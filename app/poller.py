@@ -1,0 +1,261 @@
+"""Background feeder poller.
+
+Polls the ADS-B feeder's aircraft.json on an interval, filters the tracked
+helicopter hexes, and keeps the latest known state in memory. Optionally falls
+back to airplanes.live for helicopters not visible to the local feeder.
+
+The feed format is the readsb / dump1090-fa aircraft.json schema:
+    { "now": <unix-seconds>, "aircraft": [ { "hex": ..., "lat": ..., ... } ] }
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+import httpx
+
+from .config import TrackedHeli, settings
+
+log = logging.getLogger("poller")
+
+# Consider a position "stale" once it is older than this many seconds.
+STALE_AFTER_S = 30.0
+# Drop a cached helicopter entirely if we have not seen a position in this long.
+FORGET_AFTER_S = 900.0
+
+# --- Breadcrumb trail retention ---
+# Keep up to this much history in an active trail.
+TRAIL_MAX_AGE_S = 24 * 3600
+# A contact gap longer than this wipes the trail; a fresh one starts on return.
+TRAIL_GAP_RESET_S = 30 * 60
+# Minimum spacing between recorded breadcrumbs (keeps 24h of trail bounded).
+TRAIL_MIN_INTERVAL_S = 10.0
+# Hard cap on points per trail (~24h at the min interval), protects the browser.
+TRAIL_MAX_POINTS = 9000
+
+
+def _num(value: Any) -> float | None:
+    """Coerce a feed value to float, tolerating None and the literal 'ground'."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("", "ground"):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def normalize(ac: dict[str, Any], *, source: str, feed_now: float) -> dict[str, Any]:
+    """Map a raw aircraft.json entry to the dashboard's stable shape."""
+    alt_raw = ac.get("alt_baro", ac.get("alt_geom"))
+    on_ground = isinstance(alt_raw, str) and alt_raw.strip().lower() == "ground"
+
+    seen_pos = _num(ac.get("seen_pos"))
+    lat = _num(ac.get("lat"))
+    lon = _num(ac.get("lon"))
+
+    return {
+        "hex": str(ac.get("hex", "")).lower(),
+        "callsign": (ac.get("flight") or "").strip() or None,
+        "registration": (ac.get("r") or "").strip() or None,
+        "type": (ac.get("t") or "").strip() or None,
+        "category": ac.get("category"),
+        "lat": lat,
+        "lon": lon,
+        "altitude": 0 if on_ground else _num(alt_raw),
+        "on_ground": on_ground,
+        "ground_speed": _num(ac.get("gs")),
+        "track": _num(ac.get("track")),
+        "vertical_rate": _num(ac.get("baro_rate") if ac.get("baro_rate") is not None else ac.get("geom_rate")),
+        "squawk": ac.get("squawk"),
+        "rssi": _num(ac.get("rssi")),
+        "seen": _num(ac.get("seen")),
+        "seen_pos": seen_pos,
+        "source": source,
+        # Absolute unix time this position was valid, so the client can age it.
+        "position_time": (feed_now - seen_pos) if (seen_pos is not None) else feed_now,
+    }
+
+
+def _norm_callsign(value: Any) -> str | None:
+    if not value:
+        return None
+    return str(value).strip().upper() or None
+
+
+class FeederState:
+    """Thread/async-safe-ish latest-state cache for the tracked helicopters.
+
+    Access is confined to the asyncio event loop, so a plain dict is fine.
+    State is keyed by each tracked helicopter's stable id (its tail number or
+    hex), so out-of-range helis still appear and display order is preserved.
+    """
+
+    def __init__(self, helis: list[TrackedHeli]) -> None:
+        self.helis = helis
+        # Lookups from feed identifiers back to a tracked heli id.
+        self._by_hex = {h.hex: h.id for h in helis if h.hex}
+        self._by_callsign = {cs: h.id for h in helis for cs in h.callsigns}
+        self.aircraft: dict[str, dict[str, Any]] = {}  # heli id -> latest normalized entry
+        self.trails: dict[str, list[list[float]]] = {}  # heli id -> [[lat, lon, t], ...]
+        self.last_contact: dict[str, float] = {}        # heli id -> time of last fresh position
+        self.last_poll_ok: bool = False
+        self.last_poll_time: float | None = None
+        self.last_error: str | None = None
+        self.feeder_now: float | None = None
+
+    def match(self, ac: dict[str, Any]) -> str | None:
+        """Return the tracked heli id this feed entry belongs to, or None."""
+        hit = self._by_hex.get(ac.get("hex"))
+        if hit:
+            return hit
+        return self._by_callsign.get(_norm_callsign(ac.get("callsign")))
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.time()
+        items = []
+        for heli in self.helis:
+            ac = self.aircraft.get(heli.id)
+            base = {"id": heli.id, "hex": ac.get("hex") if ac else heli.hex}
+            if ac is None:
+                items.append({**base, "status": "no_signal"})
+                continue
+            age = None
+            if ac.get("position_time") is not None:
+                age = max(0.0, now - ac["position_time"])
+            has_pos = ac.get("lat") is not None and ac.get("lon") is not None
+            if not has_pos:
+                status = "no_signal"
+            elif age is not None and age > STALE_AFTER_S:
+                status = "stale"
+            else:
+                status = "live"
+            items.append({**ac, **base, "status": status, "age": age})
+        return {
+            "now": now,
+            "poll_ok": self.last_poll_ok,
+            "last_poll_time": self.last_poll_time,
+            "last_error": self.last_error,
+            "feeder_now": self.feeder_now,
+            "tracked_count": len(self.helis),
+            "aircraft": items,
+        }
+
+    def ingest(self, entries: list[dict[str, Any]]) -> None:
+        for ac in entries:
+            heli_id = self.match(ac)
+            if heli_id and ac.get("lat") is not None:
+                self.aircraft[heli_id] = ac
+                self._record_trail(heli_id, ac)
+        # Forget positions we have not refreshed in a long time.
+        now = time.time()
+        for hid in list(self.aircraft):
+            pt = self.aircraft[hid].get("position_time")
+            if pt is not None and (now - pt) > FORGET_AFTER_S:
+                del self.aircraft[hid]
+
+    def _record_trail(self, heli_id: str, ac: dict[str, Any]) -> None:
+        lat, lon = ac.get("lat"), ac.get("lon")
+        t = ac.get("position_time") or time.time()
+        prev = self.last_contact.get(heli_id)
+        # A long gap since the last contact means a new flight: start a fresh trail.
+        if prev is not None and (t - prev) > TRAIL_GAP_RESET_S:
+            self.trails.pop(heli_id, None)
+        self.last_contact[heli_id] = t
+
+        trail = self.trails.setdefault(heli_id, [])
+        last = trail[-1] if trail else None
+        # Sample at most every TRAIL_MIN_INTERVAL_S, and skip unchanged positions.
+        if last is None or (t - last[2] >= TRAIL_MIN_INTERVAL_S and (lat != last[0] or lon != last[1])):
+            trail.append([lat, lon, t])
+        # Drop points older than 24h and cap the total length.
+        cutoff = t - TRAIL_MAX_AGE_S
+        while trail and trail[0][2] < cutoff:
+            trail.pop(0)
+        if len(trail) > TRAIL_MAX_POINTS:
+            del trail[: len(trail) - TRAIL_MAX_POINTS]
+
+    def prune_trails(self, now: float | None = None) -> None:
+        """Clear the trail of any vehicle offline longer than the gap threshold.
+
+        Runs every poll (even when the feed is down) so stale trails leave the
+        map after 30 minutes without contact.
+        """
+        now = now if now is not None else time.time()
+        for hid in list(self.trails):
+            lc = self.last_contact.get(hid)
+            if lc is None or (now - lc) > TRAIL_GAP_RESET_S:
+                del self.trails[hid]
+
+    def trails_snapshot(self) -> dict[str, list[list[float]]]:
+        """Per-heli breadcrumb points as [lat, lon] pairs, for the map."""
+        return {hid: [[p[0], p[1]] for p in pts] for hid, pts in self.trails.items() if pts}
+
+
+async def _poll_feeder(client: httpx.AsyncClient, state: FeederState) -> None:
+    resp = await client.get(settings.feeder_url, auth=settings.feeder_auth or httpx.USE_CLIENT_DEFAULT)
+    resp.raise_for_status()
+    data = resp.json()
+    feed_now = _num(data.get("now")) or time.time()
+    state.feeder_now = feed_now
+    # Normalize everything, then let ingest() match on hex or callsign.
+    entries = [normalize(ac, source="local", feed_now=feed_now) for ac in data.get("aircraft", [])]
+    state.ingest(entries)
+
+
+async def _poll_fallback(client: httpx.AsyncClient, state: FeederState) -> None:
+    """Query airplanes.live for tracked helis with no fresh local position."""
+    now = time.time()
+    missing = []
+    for heli in state.helis:
+        if not heli.hex:
+            continue
+        ac = state.aircraft.get(heli.id)
+        pt = ac.get("position_time") if ac else None
+        if pt is None or (now - pt) > STALE_AFTER_S:
+            missing.append(heli.hex)
+    if not missing:
+        return
+    url = f"{settings.fallback_url.rstrip('/')}/{','.join(missing)}"
+    resp = await client.get(url)
+    resp.raise_for_status()
+    data = resp.json()
+    feed_now = _num(data.get("now")) or time.time()
+    entries = [normalize(ac, source="fallback", feed_now=feed_now) for ac in data.get("ac", [])]
+    state.ingest(entries)
+
+
+async def poll_loop(state: FeederState) -> None:
+    """Run forever: poll the feeder (and fallback) every POLL_INTERVAL seconds."""
+    timeout = httpx.Timeout(max(5.0, settings.poll_interval * 4))
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        log.info("Polling %s every %.1fs for %d helis", settings.feeder_url, settings.poll_interval, len(state.helis))
+        while True:
+            started = time.time()
+            try:
+                await _poll_feeder(client, state)
+                if settings.fallback_enabled:
+                    try:
+                        await _poll_fallback(client, state)
+                    except Exception as exc:  # fallback must never break the local feed
+                        log.warning("Fallback poll failed: %s", exc)
+                state.last_poll_ok = True
+                state.last_error = None
+            except Exception as exc:
+                state.last_poll_ok = False
+                state.last_error = f"{type(exc).__name__}: {exc}"
+                log.warning("Feeder poll failed: %s", state.last_error)
+            finally:
+                state.last_poll_time = time.time()
+                state.prune_trails()
+
+            elapsed = time.time() - started
+            await asyncio.sleep(max(0.0, settings.poll_interval - elapsed))

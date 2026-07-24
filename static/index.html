@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Helicopter Fleet Dashboard</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="app">
+    <aside id="sidebar">
+      <header id="brand">
+        <div class="brand-title">
+          <span class="rotor" aria-hidden="true">✜</span>
+          <span>Fleet Tracker</span>
+        </div>
+        <div id="conn" class="conn" title="Feeder connection">
+          <span class="dot"></span><span class="conn-text">connecting…</span>
+        </div>
+      </header>
+
+      <div id="summary">
+        <div class="stat"><span class="stat-num" id="stat-live">0</span><span class="stat-label">Live</span></div>
+        <div class="stat"><span class="stat-num" id="stat-stale">0</span><span class="stat-label">Stale</span></div>
+        <div class="stat"><span class="stat-num" id="stat-off">0</span><span class="stat-label">No signal</span></div>
+      </div>
+
+      <ul id="fleet"></ul>
+
+      <footer id="foot">
+        <div>Last update: <span id="last-update">—</span></div>
+        <div id="foot-meta"></div>
+      </footer>
+    </aside>
+
+    <main id="map"></main>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
