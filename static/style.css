@@ -66,9 +66,9 @@ html, body {
 #fleet { list-style: none; margin: 0; padding: 6px; overflow-y: auto; flex: 1; min-height: 0; }
 .heli {
   display: grid;
-  grid-template-columns: 10px 1fr auto;
+  grid-template-columns: 10px 18px 1fr auto;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 10px;
   margin: 4px 2px;
   background: var(--panel-2);
@@ -83,6 +83,10 @@ html, body {
 .heli.live .led { background: var(--live); box-shadow: 0 0 6px var(--live); }
 .heli.stale .led { background: var(--stale); box-shadow: 0 0 6px var(--stale); }
 .heli.no_signal .led { background: var(--off); }
+/* Legend for the map: matches the heli's trail hue + dash pattern. Dimmed in
+   step with the trail once the heli stops reporting. */
+.heli .trail-key { display: block; overflow: visible; }
+.heli.no_signal .trail-key { opacity: .45; }
 .heli .name { font-weight: 600; font-size: 14px; }
 .heli .sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .heli .metric { text-align: right; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -91,7 +95,42 @@ html, body {
 #foot { padding: 10px 16px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
 #foot-meta { margin-top: 3px; }
 
+#popout, #popin {
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+  transition: border-color .12s, background .12s;
+}
+#popout:hover:not(:disabled), #popin:hover { border-color: var(--accent); }
+#popout:disabled { color: var(--muted); cursor: not-allowed; }
+#popout { width: 100%; margin-bottom: 8px; }
+#popout[hidden], #map-parked[hidden] { display: none; }
+
+/* The map lives in this slot in the main window and is moved bodily into the
+   picture-in-picture window when popped out — same element, same Leaflet
+   instance, so no state is rebuilt. #map-parked stands in while it's away. */
+#map-slot { position: relative; min-width: 0; }
 #map { height: 100%; background: #0a0e14; }
+#map-parked {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  height: 100%;
+  color: var(--muted);
+  font-size: 13px;
+}
+#map-parked p { margin: 0; }
+
+/* Applied to the <body> of the picture-in-picture document. */
+body.pip-body { height: 100vh; overflow: hidden; }
+body.pip-body #map { height: 100vh; }
 
 /* Helicopter marker: emoji + info bubble */
 .heli-icon { background: none; border: none; }

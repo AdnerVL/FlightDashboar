@@ -29,12 +29,19 @@
       <ul id="fleet"></ul>
 
       <footer id="foot">
+        <button id="popout" type="button" hidden>⧉ Pop out map</button>
         <div>Last update: <span id="last-update">—</span></div>
         <div id="foot-meta"></div>
       </footer>
     </aside>
 
-    <main id="map"></main>
+    <div id="map-slot">
+      <main id="map"></main>
+      <div id="map-parked" hidden>
+        <p>Map is in a floating window.</p>
+        <button id="popin" type="button">Bring it back</button>
+      </div>
+    </div>
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
