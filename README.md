@@ -24,7 +24,11 @@ Copy `.env.example` to `.env` and fill it in:
 | `FEEDER_USER` / `FEEDER_PASS` | HTTP basic auth for the feeder (optional) |
 | `POLL_INTERVAL` | Seconds between feeder polls (default `1.0`) |
 | `HELI_HEXES` | Comma-separated aircraft to track: US tail numbers (`N12345`, converted to their ICAO hex and also matched on callsign) and/or 6-char Mode-S hex codes. Order sets the trail colors — see Notes. Ignored when `fleet.json` exists |
-| `FALLBACK_ENABLED` | `true` to query airplanes.live for out-of-range helis |
+| `FALLBACK_ENABLED` | `true` to fill in helis the local receiver can't hear from an aggregator |
+| `FALLBACK_PROVIDERS` | Which aggregators, in the order they get asked: `adsbiq`, `airplanes.live` (default `adsbiq,airplanes.live`) |
+| `ADSBIQ_URL` | ADSBiq API base (default `https://api.adsbiq.com/v2`) |
+| `ADSBIQ_TOKEN` | ADSBiq feeder API key. Optional — ADSBiq also authenticates a feeder by source IP, so it is only needed when the dashboard runs off the receiver's box |
+| `ADSBIQ_MIN_INTERVAL` | Seconds between ADSBiq requests (default `20`, the contributor tier's limit) |
 | `FALLBACK_URL` | airplanes.live hex endpoint |
 | `LISTEN_HOST` / `LISTEN_PORT` | Where the dashboard server binds |
 
@@ -155,6 +159,19 @@ looking at the same dashboard.
   different URL, so the old one cannot be reused however it was cached. A tab
   left open from before an edit still runs the old code until it is reloaded —
   the server cannot reach into a page that never asks it for anything.
-- **Fallback**: airplanes.live is only queried for helis the local feeder
-  can't see, and only when `FALLBACK_ENABLED=true`. Please respect their usage
-  policy (≈1 request/sec).
+- **Fallbacks**: aggregators are only asked about helis the local feeder can't
+  see, only when `FALLBACK_ENABLED=true`, and each one only for what the one
+  before it didn't supply. A card shows which source its position came from
+  (`local`, `adsbiq`, `airplanes.live`). Each provider holds its own request
+  clock, so one being down or rate-limited costs nothing but its own coverage.
+  - **ADSBiq** ([adsbiq.com](https://adsbiq.com)) is free while you feed it, and
+    its endpoints are adsb.lol-v2-shaped, so the feed parser needs no changes.
+    The contributor tier allows **one request per 20 seconds**, and `/hex/{hex}`
+    takes a single hex — so the dashboard pulls the whole-network `/all`
+    snapshot once per interval and filters the fleet out of it locally, rather
+    than spending eight minutes walking a 19-ship roster one aircraft at a time.
+    That snapshot is **≈3.9 MB** (≈6,700 aircraft), i.e. **~17 GB/day** at a
+    20s interval: raise `ADSBIQ_MIN_INTERVAL` if that matters on your
+    connection. A 429 backs the provider off on its own.
+  - **airplanes.live** takes every missing hex in one comma-separated request.
+    Please respect their usage policy (≈1 request/sec).

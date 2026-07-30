@@ -144,6 +144,13 @@ def _dedup(helis: list[TrackedHeli]) -> list[TrackedHeli]:
     return out
 
 
+def _parse_tokens(name: str, default: list[str]) -> list[str]:
+    """A comma-separated env list, lowercased, or ``default`` when unset."""
+    raw = _clean(os.getenv(name))
+    tokens = [t.strip().lower() for t in raw.split(",") if t.strip()]
+    return tokens or list(default)
+
+
 def _parse_helis(name: str) -> list[TrackedHeli]:
     raw = _clean(os.getenv(name))
     tokens = [t.strip() for t in raw.split(",") if t.strip()]
@@ -195,10 +202,24 @@ class Settings:
     helis: list[TrackedHeli] = field(default_factory=_load_helis)
 
     fallback_enabled: bool = field(default_factory=lambda: _as_bool("FALLBACK_ENABLED", False))
+    # Aggregators to ask for helicopters the local receiver cannot hear, in the
+    # order they get asked. See app/fallback.py for the accepted names.
+    fallback_providers: list[str] = field(
+        default_factory=lambda: _parse_tokens("FALLBACK_PROVIDERS", ["adsbiq", "airplanes.live"])
+    )
     fallback_url: str = field(
         default_factory=lambda: _clean(os.getenv("FALLBACK_URL"))
         or "https://api.airplanes.live/v2/hex"
     )
+
+    adsbiq_url: str = field(
+        default_factory=lambda: _clean(os.getenv("ADSBIQ_URL")) or "https://api.adsbiq.com/v2"
+    )
+    # Optional: feeders are authenticated by source IP too, so the token is only
+    # needed when the dashboard runs somewhere other than the receiver.
+    adsbiq_token: str = field(default_factory=lambda: _clean(os.getenv("ADSBIQ_TOKEN")))
+    # The contributor tier allows one request per 20s; asking faster earns a 429.
+    adsbiq_min_interval: float = field(default_factory=lambda: _as_float("ADSBIQ_MIN_INTERVAL", 20.0))
 
     listen_host: str = field(default_factory=lambda: _clean(os.getenv("LISTEN_HOST")) or "0.0.0.0")
     listen_port: int = field(default_factory=lambda: _as_int("LISTEN_PORT", 8000))
@@ -227,7 +248,7 @@ class Settings:
 
     @property
     def fallback_hexes(self) -> list[str]:
-        """Hexes usable for the airplanes.live fallback lookup."""
+        """Hexes usable for an aggregator fallback lookup."""
         return [h.hex for h in self.helis if h.hex]
 
 

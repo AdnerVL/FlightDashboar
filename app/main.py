@@ -59,6 +59,7 @@ async def api_health() -> JSONResponse:
             "last_error": state.last_error,
             "tracked": len(state.helis),
             "fallback_enabled": settings.fallback_enabled,
+            "fallback_providers": settings.fallback_providers if settings.fallback_enabled else [],
         }
     )
 
@@ -70,6 +71,7 @@ async def api_config() -> JSONResponse:
         {
             "poll_interval": settings.poll_interval,
             "fallback_enabled": settings.fallback_enabled,
+            "fallback_providers": settings.fallback_providers if settings.fallback_enabled else [],
             "tracked": settings.heli_ids,
             "groups": settings.groups,
         }

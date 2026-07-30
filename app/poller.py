@@ -1,8 +1,9 @@
 """Background feeder poller.
 
 Polls the ADS-B feeder's aircraft.json on an interval, filters the tracked
-helicopter hexes, and keeps the latest known state in memory. Optionally falls
-back to airplanes.live for helicopters not visible to the local feeder.
+helicopter hexes, and keeps the latest known state in memory. Helicopters the
+local receiver cannot hear are optionally filled in from the aggregators in
+app/fallback.py, each asked in turn on its own rate limit.
 
 The feed format is the readsb / dump1090-fa aircraft.json schema:
     { "now": <unix-seconds>, "aircraft": [ { "hex": ..., "lat": ..., ... } ] }
@@ -17,6 +18,7 @@ from typing import Any
 import httpx
 
 from .config import TrackedHeli, settings
+from .fallback import FallbackProvider, build_providers
 
 log = logging.getLogger("poller")
 
@@ -119,6 +121,18 @@ class FeederState:
             return hit
         return self._by_callsign.get(_norm_callsign(ac.get("callsign")))
 
+    def tracked_raw(self, ac: dict[str, Any]) -> bool:
+        """Could this *raw* feed entry be one of ours?
+
+        A pre-filter for whole-network snapshots, where normalizing every
+        aircraft on the continent to find twenty helicopters is most of the work
+        done for nothing. Deliberately generous — ``ingest`` still decides what
+        actually matches, so a false positive here costs one wasted normalize.
+        """
+        if str(ac.get("hex", "")).lower() in self._by_hex:
+            return True
+        return any(_norm_callsign(ac.get(key)) in self._by_callsign for key in ("flight", "r"))
+
     def snapshot(self) -> dict[str, Any]:
         now = time.time()
         items = []
@@ -215,9 +229,9 @@ async def _poll_feeder(client: httpx.AsyncClient, state: FeederState) -> None:
     state.ingest(entries)
 
 
-async def _poll_fallback(client: httpx.AsyncClient, state: FeederState) -> None:
-    """Query airplanes.live for tracked helis with no fresh local position."""
-    now = time.time()
+def _missing_hexes(state: FeederState, now: float | None = None) -> list[str]:
+    """Hexes of tracked helis with no fresh position — the gap a fallback fills."""
+    now = now if now is not None else time.time()
     missing = []
     for heli in state.helis:
         if not heli.hex:
@@ -226,31 +240,58 @@ async def _poll_fallback(client: httpx.AsyncClient, state: FeederState) -> None:
         pt = ac.get("position_time") if ac else None
         if pt is None or (now - pt) > STALE_AFTER_S:
             missing.append(heli.hex)
-    if not missing:
-        return
-    url = f"{settings.fallback_url.rstrip('/')}/{','.join(missing)}"
-    resp = await client.get(url)
-    resp.raise_for_status()
-    data = resp.json()
-    feed_now = _num(data.get("now")) or time.time()
-    entries = [normalize(ac, source="fallback", feed_now=feed_now) for ac in data.get("ac", [])]
-    state.ingest(entries)
+    return missing
+
+
+async def _poll_fallback(
+    client: httpx.AsyncClient, state: FeederState, providers: list[FallbackProvider]
+) -> None:
+    """Offer each fallback a turn, in order, for whatever is still missing.
+
+    Providers run their own request clocks, so most turns are declined — the loop
+    ticks once a second while ADSBiq, for one, answers every twenty. Each is
+    isolated: one network being down or rate-limited must not cost us the next
+    one's coverage, and neither can touch the local feed's status.
+    """
+    now = time.time()
+    missing = _missing_hexes(state, now)
+    for provider in providers:
+        if not missing:
+            return
+        if not provider.due(now):
+            continue
+        try:
+            batch = await provider.fetch(client, missing, now=now)
+        except Exception as exc:
+            log.warning("Fallback %s failed: %s", provider.name, exc)
+            continue
+        feed_now = batch.now or time.time()
+        entries = [
+            normalize(ac, source=provider.name, feed_now=feed_now)
+            for ac in batch.aircraft
+            if state.tracked_raw(ac)
+        ]
+        state.ingest(entries)
+        missing = _missing_hexes(state)
 
 
 async def poll_loop(state: FeederState) -> None:
-    """Run forever: poll the feeder (and fallback) every POLL_INTERVAL seconds."""
+    """Run forever: poll the feeder (and fallbacks) every POLL_INTERVAL seconds."""
     timeout = httpx.Timeout(max(5.0, settings.poll_interval * 4))
+    providers = build_providers() if settings.fallback_enabled else []
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         log.info("Polling %s every %.1fs for %d helis", settings.feeder_url, settings.poll_interval, len(state.helis))
+        if providers:
+            log.info(
+                "Fallbacks: %s",
+                ", ".join(f"{p.name} (every {p.min_interval:.0f}s)" for p in providers),
+            )
         while True:
             started = time.time()
             try:
                 await _poll_feeder(client, state)
-                if settings.fallback_enabled:
-                    try:
-                        await _poll_fallback(client, state)
-                    except Exception as exc:  # fallback must never break the local feed
-                        log.warning("Fallback poll failed: %s", exc)
+                if providers:
+                    await _poll_fallback(client, state, providers)
                 state.last_poll_ok = True
                 state.last_error = None
             except Exception as exc:
