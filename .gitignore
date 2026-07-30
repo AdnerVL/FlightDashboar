@@ -1,4 +1,7 @@
 .env
+# The fleet roster is the same data HELI_HEXES held in .env — keep it out of
+# git for the same reason. Commit fleet.example.json instead.
+fleet.json
 __pycache__/
 *.pyc
 .venv/

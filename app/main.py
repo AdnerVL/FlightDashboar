@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
@@ -71,16 +71,54 @@ async def api_config() -> JSONResponse:
             "poll_interval": settings.poll_interval,
             "fallback_enabled": settings.fallback_enabled,
             "tracked": settings.heli_ids,
+            "groups": settings.groups,
         }
     )
 
 
+class RevalidatingStatic(StaticFiles):
+    """Static files that the browser must revalidate before reusing.
+
+    Starlette sends ETag and Last-Modified but no Cache-Control, which leaves
+    the browser free to apply *heuristic* freshness — it may reuse a cached
+    app.js for hours without ever asking us. On a dashboard whose JS and CSS get
+    edited in place that shows up as "my change isn't there", with a stale copy
+    running and no error anywhere. `no-cache` means revalidate, not "don't
+    store": the ETag still turns an unchanged asset into a 304, so this costs a
+    conditional request, not a re-download.
+    """
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
+
+def _asset_version(name: str) -> str:
+    """Cache-busting token for a static asset: its mtime."""
+    try:
+        return str(int((STATIC_DIR / name).stat().st_mtime))
+    except OSError:
+        return "0"
+
+
 @app.get("/")
-async def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+async def index() -> HTMLResponse:
+    """The dashboard UI, with its asset URLs stamped by file mtime.
+
+    no-cache on the assets themselves only helps a browser that bothers to ask.
+    Stamping the URL means an edited app.js is a *different* URL, so a stale
+    copy cannot be reused however the page was cached — the failure mode this
+    replaces was a tab quietly running last week's JavaScript with no error
+    anywhere to show for it.
+    """
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    for asset in ("app.js", "style.css"):
+        html = html.replace(f"/static/{asset}", f"/static/{asset}?v={_asset_version(asset)}")
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/static", RevalidatingStatic(directory=STATIC_DIR), name="static")
 
 
 def run() -> None:

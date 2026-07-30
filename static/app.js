@@ -22,7 +22,33 @@
   // casing underneath, against which the hue reads at ~5:1.
   const TRAIL_CASING = "#0d1117";
 
+  // Slots are group-local: the nth aircraft *within its group*, not the nth
+  // overall. Nine styles can't identify a 19-ship fleet, but they comfortably
+  // identify one agency's helicopters — which is the view you get once you
+  // collapse or deselect the other groups. Styles repeat across groups; the
+  // group header is what tells those apart.
   const trailSlot = new Map(); // heli id -> stable slot index (never renumbered)
+
+  const DEFAULT_GROUP = "Fleet"; // matches config.DEFAULT_GROUP server-side
+  let groupOrder = [];           // group names in config order
+
+  // Which agencies are folded shut. Persisted, because collapsing is how you
+  // say "I don't care about this agency today" — a preference that reopening
+  // the dashboard shouldn't undo. Wrapped because localStorage throws outright
+  // in some privacy modes, and a folded list is not worth an exception.
+  const COLLAPSED_KEY = "fleet.collapsed";
+  const collapsed = new Set(((() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(COLLAPSED_KEY));
+      return Array.isArray(saved) ? saved : [];
+    } catch { return []; }
+  })()));
+
+  function saveCollapsed() {
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+    } catch { /* preference is lost on reload; the panel still works */ }
+  }
 
   let pollMs = 1000;
   let trailData = {}; // heli id -> [[lat, lon], ...] server-kept breadcrumb history
@@ -32,6 +58,7 @@
   let focusJustSet = false;     // zoom in once when focus begins
   let lastFitKey = "";          // set of framed live ids, to avoid needless refits
   let lastAircraft = [];        // most recent snapshot, for instant re-render on toggle
+  let lastData = null;          // the whole payload, so panel-only re-renders can reuse it
 
   const markers = {}; // heli id -> L.Marker
   const trails = {};   // heli id -> { casing: L.Polyline, line: L.Polyline }
@@ -118,8 +145,26 @@
 
   // Slots are handed out once, in config order, and never reassigned — a heli
   // dropping off the feed must not repaint the ones that remain.
-  const assignTrailSlots = (ids) => {
-    for (const id of ids) if (!trailSlot.has(id)) trailSlot.set(id, trailSlot.size);
+  const registerGroups = (groups) => {
+    for (const g of groups) {
+      if (!groupOrder.includes(g.name)) groupOrder.push(g.name);
+      g.ids.forEach((id, i) => {
+        if (!trailSlot.has(id)) trailSlot.set(id, i);
+      });
+    }
+  };
+
+  // Backstop shape for anything /api/config didn't list (or if that fetch
+  // failed): bucket the live snapshot the same way, sorted so the slots land
+  // identically on every reload.
+  const groupsFromAircraft = (aircraft) => {
+    const by = new Map();
+    for (const ac of [...aircraft].sort((a, b) => String(a.id).localeCompare(String(b.id)))) {
+      const name = ac.group || DEFAULT_GROUP;
+      if (!by.has(name)) by.set(name, []);
+      by.get(name).push(ac.id);
+    }
+    return [...by].map(([name, ids]) => ({ name, ids }));
   };
 
   function trailStyle(id) {
@@ -303,39 +348,84 @@
     renderMap(lastAircraft);
   }
 
+  // Status order within a group: live first, then stale, then no-signal.
+  const STATUS_ORDER = { live: 0, stale: 1, no_signal: 2 };
+
+  function heliRow(ac) {
+    const li = document.createElement("li");
+    li.dataset.id = ac.id;
+    li.className = `heli ${ac.status}${selected.has(ac.id) ? " selected" : ""}`;
+    // Trail key: the legend for the map. Color and dash come from our own
+    // tables, never the feed, so they are safe to interpolate unescaped.
+    const { color, dashArray } = trailStyle(ac.id);
+    li.innerHTML = `
+      <span class="led"></span>
+      <svg class="trail-key" width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+        <line x1="1" y1="5" x2="17" y2="5" stroke="${color}" stroke-width="3"
+              stroke-linecap="round"${dashArray ? ` stroke-dasharray="${dashArray}"` : ""} />
+      </svg>
+      <div>
+        <div class="name">${esc(label(ac))}</div>
+        <div class="sub">${esc(ac.type || "—")} · ${ageText(ac)}</div>
+      </div>
+      <div class="metric">
+        <div><b>${ac.on_ground ? "GND" : fmt(ac.altitude, 0)}</b> ft</div>
+        <div>${fmt(ac.ground_speed, 0)} kt</div>
+      </div>`;
+    li.addEventListener("click", () => toggleSelect(ac.id));
+    return li;
+  }
+
+  // Group header: live/total count, a caret that hides the group's rows, and a
+  // body click that frames or unframes the whole group at once.
+  function groupRow(name, members) {
+    const ids = members.map((m) => m.id);
+    const live = members.filter((m) => m.status === "live").length;
+    const on = ids.filter((id) => selected.has(id)).length;
+    const isCollapsed = collapsed.has(name);
+    const li = document.createElement("li");
+    li.className = `group ${on === ids.length ? "all" : on ? "some" : "none"}${isCollapsed ? " folded" : ""}`;
+    // The two controls do different things, so each says which it is — the
+    // caret folds the agency away, the header body frames it on the map.
+    li.innerHTML = `
+      <button class="caret" type="button" aria-expanded="${!isCollapsed}"
+              title="${isCollapsed ? `Show these ${ids.length} aircraft` : "Hide this agency's aircraft"}"
+              >${isCollapsed ? "▸" : "▾"}</button>
+      <div class="gname" title="Show or hide this agency on the map">${esc(name)}</div>
+      <div class="gcount">${live}/${ids.length} live</div>`;
+    li.querySelector(".caret").addEventListener("click", (e) => {
+      e.stopPropagation(); // the caret only folds; it must not change framing
+      toggleCollapse(name);
+    });
+    li.addEventListener("click", () => toggleGroup(ids));
+    return li;
+  }
+
   function renderPanel(data) {
     const list = document.getElementById("fleet");
     const counts = { live: 0, stale: 0, no_signal: 0 };
     list.innerHTML = "";
 
-    // Live first, then stale, then no-signal; each group keeps config order.
-    const order = { live: 0, stale: 1, no_signal: 2 };
-    const sorted = [...data.aircraft].sort((a, b) => (order[a.status] ?? 3) - (order[b.status] ?? 3));
-
-    for (const ac of sorted) {
+    const byGroup = new Map();
+    for (const ac of data.aircraft) {
       counts[ac.status] = (counts[ac.status] || 0) + 1;
-      const li = document.createElement("li");
-      li.dataset.id = ac.id;
-      li.className = `heli ${ac.status}${selected.has(ac.id) ? " selected" : ""}`;
-      // Trail key: the legend for the map. Color and dash come from our own
-      // tables, never the feed, so they are safe to interpolate unescaped.
-      const { color, dashArray } = trailStyle(ac.id);
-      li.innerHTML = `
-        <span class="led"></span>
-        <svg class="trail-key" width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
-          <line x1="1" y1="5" x2="17" y2="5" stroke="${color}" stroke-width="3"
-                stroke-linecap="round"${dashArray ? ` stroke-dasharray="${dashArray}"` : ""} />
-        </svg>
-        <div>
-          <div class="name">${esc(label(ac))}</div>
-          <div class="sub">${esc(ac.type || "—")} · ${ageText(ac)}</div>
-        </div>
-        <div class="metric">
-          <div><b>${ac.on_ground ? "GND" : fmt(ac.altitude, 0)}</b> ft</div>
-          <div>${fmt(ac.ground_speed, 0)} kt</div>
-        </div>`;
-      li.addEventListener("click", () => toggleSelect(ac.id));
-      list.appendChild(li);
+      const name = ac.group || DEFAULT_GROUP;
+      if (!byGroup.has(name)) byGroup.set(name, []);
+      byGroup.get(name).push(ac);
+    }
+    // Config order first; anything the server added since then goes after it.
+    const names = [
+      ...groupOrder.filter((n) => byGroup.has(n)),
+      ...[...byGroup.keys()].filter((n) => !groupOrder.includes(n)),
+    ];
+
+    for (const name of names) {
+      const members = byGroup.get(name)
+        .sort((a, b) => (STATUS_ORDER[a.status] ?? 3) - (STATUS_ORDER[b.status] ?? 3));
+      list.appendChild(groupRow(name, members));
+      // Collapsing only folds the rows away — the group stays on the map.
+      if (collapsed.has(name)) continue;
+      for (const ac of members) list.appendChild(heliRow(ac));
     }
 
     document.getElementById("stat-live").textContent = counts.live || 0;
@@ -350,15 +440,38 @@
     document.getElementById("foot-meta").textContent = data.last_error ? `⚠ ${data.last_error}` : "";
   }
 
+  // Reflect a selection change immediately rather than waiting for the next
+  // tick. The panel is re-rendered whole because a row toggle also moves its
+  // group header between none/some/all.
+  function applySelection() {
+    lastFitKey = ""; // force a reframe now that the selection changed
+    renderMap(lastAircraft);
+    if (lastData) renderPanel(lastData);
+  }
+
   // Click a heli (list row or marker) to add/remove it from the framed set.
   function toggleSelect(id) {
     if (selected.has(id)) selected.delete(id);
     else selected.add(id);
-    lastFitKey = ""; // force a reframe now that the selection changed
-    document.querySelectorAll(".heli").forEach((el) =>
-      el.classList.toggle("selected", selected.has(el.dataset.id))
-    );
-    renderMap(lastAircraft); // reflect the change immediately, don't wait a tick
+    applySelection();
+  }
+
+  // Click a group header to frame the whole group; click again to drop it.
+  // Partly-selected counts as off, so one click always completes the group.
+  function toggleGroup(ids) {
+    const on = !ids.every((id) => selected.has(id));
+    for (const id of ids) {
+      if (on) selected.add(id);
+      else selected.delete(id);
+    }
+    applySelection();
+  }
+
+  function toggleCollapse(name) {
+    if (collapsed.has(name)) collapsed.delete(name);
+    else collapsed.add(name);
+    saveCollapsed();
+    if (lastData) renderPanel(lastData); // panel-only: the map is unaffected
   }
 
   // ---- Floating map window --------------------------------------------------
@@ -463,10 +576,9 @@
       const res = await fetch("/api/aircraft", { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      lastData = data;
       lastAircraft = data.aircraft;
-      // Backstop for anything /api/config didn't list (or if that fetch failed):
-      // sorted so the slots land the same way on every reload.
-      assignTrailSlots(data.aircraft.map((ac) => ac.id).sort());
+      registerGroups(groupsFromAircraft(data.aircraft));
       // Seed the default selection (all helis) the first time we have data.
       if (!selectionInit && data.aircraft.length) {
         data.aircraft.forEach((ac) => selected.add(ac.id));
@@ -493,7 +605,8 @@
       const cfg = await (await fetch("/api/config")).json();
       if (cfg.poll_interval) pollMs = Math.max(500, cfg.poll_interval * 1000);
       // Config order is the stable one: it survives a heli dropping off the feed.
-      if (Array.isArray(cfg.tracked)) assignTrailSlots(cfg.tracked);
+      if (Array.isArray(cfg.groups) && cfg.groups.length) registerGroups(cfg.groups);
+      else if (Array.isArray(cfg.tracked)) registerGroups([{ name: DEFAULT_GROUP, ids: cfg.tracked }]);
     } catch { /* use default */ }
     // Always show the control; a disabled button with a reason beats a missing
     // one when the API is absent only because of how the page was reached.

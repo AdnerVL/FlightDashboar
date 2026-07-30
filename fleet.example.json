@@ -1,0 +1,10 @@
+{
+  "Example County SO": [
+    { "tail": "N12345", "hex": "a1b2c3" },
+    { "tail": "N678CD" }
+  ],
+  "Example State Police": [
+    { "hex": "a0f1e2" },
+    "N911AB"
+  ]
+}

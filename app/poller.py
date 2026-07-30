@@ -124,7 +124,11 @@ class FeederState:
         items = []
         for heli in self.helis:
             ac = self.aircraft.get(heli.id)
-            base = {"id": heli.id, "hex": ac.get("hex") if ac else heli.hex}
+            base = {
+                "id": heli.id,
+                "hex": ac.get("hex") if ac else heli.hex,
+                "group": heli.group,
+            }
             if ac is None:
                 items.append({**base, "status": "no_signal"})
                 continue
