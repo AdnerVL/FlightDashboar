@@ -211,15 +211,24 @@ class Settings:
         default_factory=lambda: _clean(os.getenv("FALLBACK_URL"))
         or "https://api.airplanes.live/v2/hex"
     )
+    # Seconds between polled-provider requests. Once the ADSBiq stream covers the
+    # station's zone at 1s, the polled path only matters for aircraft outside it,
+    # and asking every second earns a 429 rather than better coverage.
+    fallback_min_interval: float = field(
+        default_factory=lambda: _as_float("FALLBACK_MIN_INTERVAL", 10.0)
+    )
 
-    adsbiq_url: str = field(
-        default_factory=lambda: _clean(os.getenv("ADSBIQ_URL")) or "https://api.adsbiq.com/v2"
+    adsbiq_ws_url: str = field(
+        default_factory=lambda: _clean(os.getenv("ADSBIQ_WS_URL")) or "wss://api.adsbiq.com/ws"
     )
     # Optional: feeders are authenticated by source IP too, so the token is only
     # needed when the dashboard runs somewhere other than the receiver.
     adsbiq_token: str = field(default_factory=lambda: _clean(os.getenv("ADSBIQ_TOKEN")))
-    # The contributor tier allows one request per 20s; asking faster earns a 429.
-    adsbiq_min_interval: float = field(default_factory=lambda: _as_float("ADSBIQ_MIN_INTERVAL", 20.0))
+
+    # The receiver's location, which is the center of the ADSBiq zone channel
+    # (250 nm radius). Defaults to the Fruitland Park, FL station.
+    station_lat: float = field(default_factory=lambda: _as_float("STATION_LAT", 28.8608))
+    station_lon: float = field(default_factory=lambda: _as_float("STATION_LON", -81.9081))
 
     listen_host: str = field(default_factory=lambda: _clean(os.getenv("LISTEN_HOST")) or "0.0.0.0")
     listen_port: int = field(default_factory=lambda: _as_int("LISTEN_PORT", 8000))

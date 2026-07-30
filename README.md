@@ -6,17 +6,26 @@ OpenStreetMap view. It reads ADS-B positions from your feeder's
 Mode-S hex codes, and serves a live map + status panel.
 
 ```
- feeder (aircraft.json)  ──poll──▶  FastAPI backend  ──HTTP──▶  Leaflet dashboard
-        + basic auth              (filters the tracked fleet)    (OpenStreetMap)
+ feeder (aircraft.json)  ──poll 1s──▶  FastAPI backend  ──HTTP──▶  Leaflet dashboard
+        + basic auth                 (filters the tracked fleet)    (OpenStreetMap)
+                                          ▲
+ ADSBiq zone channel  ──push 1s────────── ┤   (WebSocket, 250nm around the station)
+ airplanes.live       ──poll, on demand── ┘   (whatever the zone can't reach)
 ```
+
+The receiver is the primary source and the only one polled every second. An
+aggregator is asked only about aircraft it has no fresh position for, which is
+how a fleet spread across two states works from one antenna — see
+[Fallbacks](#notes).
 
 Aircraft are grouped by agency, so a multi-county fleet reads as a handful of
 named groups rather than one long list — see [Fleet groups](#fleet-groups).
 
 ## Configuration
 
-All settings live in `.env` (never committed — it holds the feeder password).
-Copy `.env.example` to `.env` and fill it in:
+All settings live in `.env` (never committed — it holds the feeder password and
+the ADSBiq token). Copy `.env.example` to `.env` and fill it in. The file is read
+once at import, so **any `.env` edit needs a server restart** to take effect:
 
 | Variable | Meaning |
 | --- | --- |
@@ -25,11 +34,12 @@ Copy `.env.example` to `.env` and fill it in:
 | `POLL_INTERVAL` | Seconds between feeder polls (default `1.0`) |
 | `HELI_HEXES` | Comma-separated aircraft to track: US tail numbers (`N12345`, converted to their ICAO hex and also matched on callsign) and/or 6-char Mode-S hex codes. Order sets the trail colors — see Notes. Ignored when `fleet.json` exists |
 | `FALLBACK_ENABLED` | `true` to fill in helis the local receiver can't hear from an aggregator |
-| `FALLBACK_PROVIDERS` | Which aggregators, in the order they get asked: `adsbiq`, `airplanes.live` (default `adsbiq,airplanes.live`) |
-| `ADSBIQ_URL` | ADSBiq API base (default `https://api.adsbiq.com/v2`) |
+| `FALLBACK_PROVIDERS` | Which fallbacks are on: `adsbiq` (the zone stream), `airplanes.live` (polled). Order applies to the polled ones (default `adsbiq,airplanes.live`) |
+| `ADSBIQ_WS_URL` | ADSBiq WebSocket base (default `wss://api.adsbiq.com/ws`); `lat`/`lon` are appended to make it the **zone** channel |
 | `ADSBIQ_TOKEN` | ADSBiq feeder API key. Optional — ADSBiq also authenticates a feeder by source IP, so it is only needed when the dashboard runs off the receiver's box |
-| `ADSBIQ_MIN_INTERVAL` | Seconds between ADSBiq requests (default `20`, the contributor tier's limit) |
+| `STATION_LAT` / `STATION_LON` | The receiver's location, which centers the 250 nm ADSBiq zone (default: the Fruitland Park, FL station) |
 | `FALLBACK_URL` | airplanes.live hex endpoint |
+| `FALLBACK_MIN_INTERVAL` | Seconds between polled-provider requests (default `10`). Once ADSBiq streams the zone, this path only serves aircraft outside it, and 1/s earns a 429 |
 | `LISTEN_HOST` / `LISTEN_PORT` | Where the dashboard server binds |
 
 ### Fleet groups
@@ -87,6 +97,24 @@ python -m app.main
 
 Then open `http://<host>:<LISTEN_PORT>/` (default `http://localhost:8000/`).
 
+Restarting is cheap but not free: trails live in memory only, so every
+breadcrumb history starts over (see Notes).
+
+### Layout
+
+| File | Role |
+| --- | --- |
+| `app/config.py` | Reads `.env` and `fleet.json` once at import into one `settings` object |
+| `app/poller.py` | The polling loop, the feed→dashboard shape mapping, and the in-memory state (positions, trails, staleness) |
+| `app/fallback.py` | The ADSBiq zone WebSocket client (connect, reconnect, patch merging) and one class per polled aggregator, each holding its own rate limit. Speaks to the networks only — the poller does the matching and bookkeeping |
+| `app/nnumber.py` | US tail number → ICAO hex conversion |
+| `app/main.py` | FastAPI routes and static-asset cache handling |
+| `static/` | The dashboard itself: `index.html`, `app.js`, `style.css` |
+
+Adding an aggregator means a subclass of `FallbackProvider` with a `fetch()` and
+an entry in `_ALIASES` / `_build`; nothing in the poller needs to change as long
+as the network returns the adsb.lol v2 shape.
+
 ## Using the dashboard
 
 The sidebar lists every tracked aircraft under its agency. Two things are
@@ -117,8 +145,8 @@ looking at the same dashboard.
 | `GET /` | The dashboard UI, with its asset URLs mtime-stamped |
 | `GET /api/aircraft` | Current state of every tracked helicopter, each tagged with its group |
 | `GET /api/trails` | Breadcrumb history per helicopter |
-| `GET /api/health` | Poller status / last error |
-| `GET /api/config` | Non-secret settings the UI needs, including the tracked list and the groups in slot order |
+| `GET /api/health` | Poller status / last error, plus which fallbacks are configured |
+| `GET /api/config` | Non-secret settings the UI needs: the tracked list, the groups in slot order, and the active fallback providers. Never the feeder credentials or the ADSBiq token |
 
 ## Notes
 
@@ -165,13 +193,37 @@ looking at the same dashboard.
   (`local`, `adsbiq`, `airplanes.live`). Each provider holds its own request
   clock, so one being down or rate-limited costs nothing but its own coverage.
   - **ADSBiq** ([adsbiq.com](https://adsbiq.com)) is free while you feed it, and
-    its endpoints are adsb.lol-v2-shaped, so the feed parser needs no changes.
-    The contributor tier allows **one request per 20 seconds**, and `/hex/{hex}`
-    takes a single hex — so the dashboard pulls the whole-network `/all`
-    snapshot once per interval and filters the fleet out of it locally, rather
-    than spending eight minutes walking a 19-ship roster one aircraft at a time.
-    That snapshot is **≈3.9 MB** (≈6,700 aircraft), i.e. **~17 GB/day** at a
-    20s interval: raise `ADSBIQ_MIN_INTERVAL` if that matters on your
-    connection. A 429 backs the provider off on its own.
-  - **airplanes.live** takes every missing hex in one comma-separated request.
-    Please respect their usage policy (≈1 request/sec).
+    is consumed as a **WebSocket on the zone channel** —
+    `wss://api.adsbiq.com/ws/?lat=…&lon=…` — which pushes every aircraft within
+    **250 nm of `STATION_LAT`/`STATION_LON` once a second**. The two alternatives
+    are both too slow to place a moving helicopter: the default global channel
+    pushes every 10 s, and the contributor REST tier allows one request per 20 s.
+    Frames are adsb.lol-v2-shaped, so the feed parser needs no changes.
+  - **Zone deltas are patches, not aircraft.** After the opening `full` frame the
+    server sends only changed fields — a frame may carry `gs` and `track` with no
+    position at all, and never repeats a registration or type — so
+    `app/fallback.py` merges patches into a record per tracked hex and hands on
+    the merged record. `seen_pos` travels in the patches, so a position that
+    stops being re-sent ages out correctly instead of looking fresh forever.
+    A `remove` list drops an aircraft; a sequence gap is logged (later patches
+    recover on their own, but it is the first thing to check if a trail has a
+    hole); a reconnect discards merged state and waits for a fresh seed.
+  - **Zone radius is a coverage limit.** 250 nm of Fruitland Park covers every
+    Florida agency in the roster and nothing near Lake County, Indiana — those
+    aircraft are reached by airplanes.live, which is why both are configured.
+  - **airplanes.live** takes every missing hex in one comma-separated request,
+    every `FALLBACK_MIN_INTERVAL` seconds. Sustained 1/s polling gets a 429 with
+    a ~10 s `Retry-After` — which the provider honors on its own — and buys
+    nothing, since the aircraft it is asked about are exactly the ones no faster
+    source can see at all.
+- **Which source wins** (`FeederState._accepts`): sources are ranked — the
+  receiver first, then the fallbacks in the order `FALLBACK_PROVIDERS` lists them
+  — and **staleness, not raw recency, is the tiebreak**. A lower-ranked source
+  may only write once what's on screen has gone stale, so it fills gaps instead
+  of competing; a higher-ranked one takes over as soon as its own position is
+  fresh, even if a second or two behind. That second rule matters more than it
+  looks: two networks watching the same helicopter are always fractionally apart,
+  so on recency alone whichever answered first would own the aircraft
+  indefinitely — including an aggregator that beat the local receiver to the
+  first poll. A handover can step a position backwards once; trails never record
+  a point older than their last, so nothing doubles back.

@@ -11,7 +11,8 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
-from .poller import FeederState, poll_loop
+from .fallback import build_stream
+from .poller import FeederState, poll_loop, stream_fallback
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
@@ -19,20 +20,27 @@ log = logging.getLogger("main")
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 state = FeederState(settings.helis)
+# Held open for the process's lifetime when configured, so it is built once here
+# rather than per connection — /api/health reports off it.
+stream = build_stream() if settings.fallback_enabled else None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(poll_loop(state))
+    tasks = [asyncio.create_task(poll_loop(state))]
+    if stream is not None:
+        tasks.append(asyncio.create_task(stream_fallback(state, stream)))
     log.info("Dashboard starting on http://%s:%d", settings.listen_host, settings.listen_port)
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="Helicopter Fleet Dashboard", lifespan=lifespan)
@@ -60,6 +68,7 @@ async def api_health() -> JSONResponse:
             "tracked": len(state.helis),
             "fallback_enabled": settings.fallback_enabled,
             "fallback_providers": settings.fallback_providers if settings.fallback_enabled else [],
+            "adsbiq_stream": stream.status() if stream is not None else None,
         }
     )
 

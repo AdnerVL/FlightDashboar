@@ -18,12 +18,14 @@ from typing import Any
 import httpx
 
 from .config import TrackedHeli, settings
-from .fallback import FallbackProvider, build_providers
+from .fallback import AdsbIqZoneStream, FallbackProvider, build_providers, canonical_providers
 
 log = logging.getLogger("poller")
 
 # Consider a position "stale" once it is older than this many seconds.
 STALE_AFTER_S = 30.0
+# Source label for the local receiver, which outranks every fallback.
+LOCAL_SOURCE = "local"
 # Drop a cached helicopter entirely if we have not seen a position in this long.
 FORGET_AFTER_S = 900.0
 
@@ -106,6 +108,10 @@ class FeederState:
         # Lookups from feed identifiers back to a tracked heli id.
         self._by_hex = {h.hex: h.id for h in helis if h.hex}
         self._by_callsign = {cs: h.id for h in helis for cs in h.callsigns}
+        # Source precedence: the receiver, then the fallbacks as configured.
+        self._source_rank = {
+            name: i for i, name in enumerate([LOCAL_SOURCE, *canonical_providers()])
+        }
         self.aircraft: dict[str, dict[str, Any]] = {}  # heli id -> latest normalized entry
         self.trails: dict[str, list[list[float]]] = {}  # heli id -> [[lat, lon, t], ...]
         self.last_contact: dict[str, float] = {}        # heli id -> time of last fresh position
@@ -167,10 +173,53 @@ class FeederState:
             "aircraft": items,
         }
 
+    def _rank(self, source: Any) -> int:
+        """Priority of a source — lower wins. Unknown sources sort last."""
+        return self._source_rank.get(source, len(self._source_rank))
+
+    def _accepts(self, heli_id: str, ac: dict[str, Any]) -> bool:
+        """Whether this entry may replace what we already hold for the aircraft.
+
+        Several sources describe the same helicopter at the same time — the
+        receiver and the ADSBiq zone stream both once a second — so someone has to
+        arbitrate, and it cannot be "last write wins" or a card's source and
+        position would flap between feeds that disagree by fractions of a second.
+
+        Sources are ranked: the receiver first, then the fallbacks in the order
+        `FALLBACK_PROVIDERS` lists them. Staleness — not raw recency — is the
+        tiebreak, in both directions:
+
+        * A **lower-ranked** source may only write once what we hold has gone
+          stale, so it fills gaps instead of competing.
+        * A **higher-ranked** source takes over as soon as its own position is
+          fresh, even if it is a second or two behind what is on screen. Two
+          networks watching the same helicopter are always fractionally apart, and
+          whoever happened to answer first would otherwise own the aircraft
+          forever — which is exactly how the receiver's own coverage would end up
+          losing to an aggregator that beat it to the first poll.
+
+        The handover can therefore step a position slightly backwards, once.
+        ``_record_trail`` won't record a point older than the last one, so a trail
+        cannot double back.
+        """
+        cur = self.aircraft.get(heli_id)
+        if cur is None:
+            return True
+        if cur.get("source") == ac.get("source"):
+            return True  # same source: its latest word is the truth by definition
+        cur_t, new_t = cur.get("position_time"), ac.get("position_time")
+        cur_rank, new_rank = self._rank(cur.get("source")), self._rank(ac.get("source"))
+        if new_rank < cur_rank:
+            return new_t is None or (time.time() - new_t) <= STALE_AFTER_S
+        if new_rank > cur_rank:
+            return cur_t is None or (time.time() - cur_t) > STALE_AFTER_S
+        # Same rank, different label: keep the newer position and nothing older.
+        return cur_t is None or new_t is None or new_t >= cur_t
+
     def ingest(self, entries: list[dict[str, Any]]) -> None:
         for ac in entries:
             heli_id = self.match(ac)
-            if heli_id and ac.get("lat") is not None:
+            if heli_id and ac.get("lat") is not None and self._accepts(heli_id, ac):
                 self.aircraft[heli_id] = ac
                 self._record_trail(heli_id, ac)
         # Forget positions we have not refreshed in a long time.
@@ -225,7 +274,7 @@ async def _poll_feeder(client: httpx.AsyncClient, state: FeederState) -> None:
     feed_now = _num(data.get("now")) or time.time()
     state.feeder_now = feed_now
     # Normalize everything, then let ingest() match on hex or callsign.
-    entries = [normalize(ac, source="local", feed_now=feed_now) for ac in data.get("aircraft", [])]
+    entries = [normalize(ac, source=LOCAL_SOURCE, feed_now=feed_now) for ac in data.get("aircraft", [])]
     state.ingest(entries)
 
 
@@ -246,10 +295,11 @@ def _missing_hexes(state: FeederState, now: float | None = None) -> list[str]:
 async def _poll_fallback(
     client: httpx.AsyncClient, state: FeederState, providers: list[FallbackProvider]
 ) -> None:
-    """Offer each fallback a turn, in order, for whatever is still missing.
+    """Offer each polled fallback a turn, in order, for whatever is still missing.
 
-    Providers run their own request clocks, so most turns are declined — the loop
-    ticks once a second while ADSBiq, for one, answers every twenty. Each is
+    "Still missing" already accounts for the ADSBiq stream, which will have filled
+    in anything inside its zone a fraction of a second ago — so in practice these
+    providers only get asked about aircraft beyond the zone radius. Each is
     isolated: one network being down or rate-limited must not cost us the next
     one's coverage, and neither can touch the local feed's status.
     """
@@ -273,6 +323,22 @@ async def _poll_fallback(
         ]
         state.ingest(entries)
         missing = _missing_hexes(state)
+
+
+async def stream_fallback(state: FeederState, stream: AdsbIqZoneStream) -> None:
+    """Feed the ADSBiq zone stream into the state for the life of the process.
+
+    Runs beside the poll loop rather than inside it: a socket that pushes once a
+    second has nothing to gain from being asked, and a reconnect must not stall
+    the local feeder's own polling.
+    """
+
+    def handle(records: list[dict[str, Any]], feed_now: float) -> None:
+        entries = [normalize(ac, source=stream.name, feed_now=feed_now) for ac in records]
+        state.ingest(entries)
+
+    log.info("ADSBiq zone stream: 250nm around %.4f, %.4f", stream.lat, stream.lon)
+    await stream.run(state.tracked_raw, handle)
 
 
 async def poll_loop(state: FeederState) -> None:
