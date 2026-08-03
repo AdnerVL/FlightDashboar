@@ -510,7 +510,7 @@ async def _poll_fallback(
         if not provider.due(now):
             continue
         try:
-            batch = await provider.fetch(client, missing, now=now)
+            batch = await provider.fetch(client, missing)
         except Exception as exc:
             log.warning("Fallback %s failed: %s", provider.name, exc)
             continue

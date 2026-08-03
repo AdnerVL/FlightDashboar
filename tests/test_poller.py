@@ -187,7 +187,7 @@ def test_an_empty_feed_is_not_the_rosters_fault(state: FeederState) -> None:
     assert state.feed_status()["roster_suspect"] is False
 
 
-def test_an_empty_roster_is_not_suspect(helis) -> None:
+def test_an_empty_roster_is_not_suspect() -> None:
     empty = FeederState([], [])
     empty.feed_aircraft_count = 63
     empty.started_at = time.time() - (ROSTER_SUSPECT_AFTER_S + 60)

@@ -107,22 +107,23 @@ class FallbackProvider:
         """Refuse turns for the next ``seconds``. Never brings a wait forward."""
         self._next_allowed = max(self._next_allowed, now + max(0.0, seconds))
 
-    async def fetch(self, client: httpx.AsyncClient, missing: list[str], *, now: float) -> Batch:
+    async def fetch(self, client: httpx.AsyncClient, missing: list[str]) -> Batch:
+        """Ask this network about ``missing``. Rate limiting is handled by _get."""
         raise NotImplementedError
 
-    async def _get(self, client: httpx.AsyncClient, url: str, *, now: float, **kwargs: Any) -> httpx.Response:
+    async def _get(self, client: httpx.AsyncClient, url: str, **kwargs: Any) -> httpx.Response:
         """GET with the provider's timeout, honoring a 429's Retry-After.
 
         The request counts against the limit whether or not it succeeded, so the
         clock advances before the response is even inspected — a provider that
         errors every time still gets asked only as often as it permits.
 
-        Deferral is measured from real time rather than the ``now`` the poll cycle
-        started with: a request may itself take most of the interval (this
-        provider's timeout is 15 s against a 10 s limit), and dating the next slot
-        from before it means the interval quietly shrinks by however long the last
-        request took — which is exactly when a provider is slow because it is
-        already unhappy with us.
+        Deliberately takes no ``now``: deferral is measured from real time, not from
+        whenever the poll cycle started. A request may itself take most of the
+        interval (this provider's timeout is 15 s against a 10 s limit), and dating
+        the next slot from before it means the interval quietly shrinks by however
+        long the last request took — which is exactly when a provider is slow
+        because it is already unhappy with us.
         """
         self.defer(self.min_interval, now=time.time())
         resp = await client.get(url, timeout=self.timeout, **kwargs)
@@ -160,13 +161,13 @@ class AirplanesLive(FallbackProvider):
         self.base_url = base_url.rstrip("/")
         self.batch_size = max(1, batch_size)
 
-    async def fetch(self, client: httpx.AsyncClient, missing: list[str], *, now: float) -> Batch:
+    async def fetch(self, client: httpx.AsyncClient, missing: list[str]) -> Batch:
         aircraft: list[dict[str, Any]] = []
         clock: float | None = None
         batches = [missing[i : i + self.batch_size] for i in range(0, len(missing), self.batch_size)]
         for i, batch in enumerate(batches):
             try:
-                resp = await self._get(client, f"{self.base_url}/{','.join(batch)}", now=now)
+                resp = await self._get(client, f"{self.base_url}/{','.join(batch)}")
             except Exception as exc:
                 # One rejected batch must not discard the ones that answered.
                 log.warning("%s batch %d/%d failed: %s", self.name, i + 1, len(batches), exc)

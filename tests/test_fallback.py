@@ -72,7 +72,7 @@ async def test_a_request_counts_against_the_limit_even_when_it_fails() -> None:
     transport = httpx.MockTransport(lambda req: httpx.Response(500))
     async with httpx.AsyncClient(transport=transport) as client:
         with pytest.raises(httpx.HTTPStatusError):
-            await p._get(client, "https://x/hex/a", now=1000.0)
+            await p._get(client, "https://x/hex/a")
     assert not p.due(1000.0)
 
 
@@ -84,7 +84,7 @@ async def test_a_429_backs_off_by_retry_after() -> None:
     )
     async with httpx.AsyncClient(transport=transport) as client:
         with pytest.raises(httpx.HTTPStatusError):
-            await p._get(client, "https://x/hex/a", now=1000.0)
+            await p._get(client, "https://x/hex/a")
     import time
 
     assert not p.due(time.time() + 40)
@@ -106,7 +106,7 @@ async def test_hexes_are_split_into_batches() -> None:
 
     provider = AirplanesLive("https://api.airplanes.live/v2/hex", batch_size=3)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        batch = await provider.fetch(client, [f"a0000{i}" for i in range(7)], now=1000.0)
+        batch = await provider.fetch(client, [f"a0000{i}" for i in range(7)])
 
     assert len(seen) == 3                       # 3 + 3 + 1
     assert len(batch.aircraft) == 3             # every batch's results are kept
@@ -126,7 +126,7 @@ async def test_one_failing_batch_does_not_discard_the_others() -> None:
 
     provider = AirplanesLive("https://x/hex", batch_size=2)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        batch = await provider.fetch(client, ["a", "b", "c", "d"], now=1000.0)
+        batch = await provider.fetch(client, ["a", "b", "c", "d"])
 
     assert calls["n"] == 2
     assert len(batch.aircraft) == 1  # the surviving batch

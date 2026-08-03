@@ -1,0 +1,34 @@
+# Line endings.
+#
+# Without this, whether a file lands in the repo as LF or CRLF depends on the
+# machine and the tool that last wrote it. That already happened here: two test
+# files were rewritten by a script running in Windows text mode and came back as
+# CRLF, turning a five-line change into a 1,150-line diff that hid what actually
+# changed. Nothing in the review caught it, because nothing was wrong with the
+# code.
+#
+# `text=auto` lets git decide what is text (binaries are detected and left alone);
+# `eol=lf` puts LF in the working tree too, so the file on disk matches the file in
+# the repo and no tool has to guess. This is the convention the codebase already
+# follows -- every tracked file except .env.example was already LF -- so it is
+# written down rather than introduced.
+* text=auto eol=lf
+
+# Windows script hosts are the real exception: cmd.exe can mis-parse a .bat/.cmd
+# whose lines end in LF, so these keep CRLF in the working tree regardless. There
+# are none in the tree today; the rule is here so that adding one later cannot
+# quietly break it. PowerShell is fine with LF and needs no exemption.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Declared binary so git never applies newline translation or tries to diff them
+# as text. None are tracked yet, but a screenshot in the README is the obvious way
+# for one to arrive, and a translated PNG is a corrupted PNG.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary

@@ -132,6 +132,16 @@ them) and asserting the mapping is injective and covers `a00001`–`adf7c7` exac
 Injectivity is the property that matters operationally: two aircraft colliding on
 one hex means the dashboard silently tracks the wrong helicopter.
 
+**Linting is optional** — nothing in the app or the test suite needs `ruff`, and
+it is in `[project.optional-dependencies] dev` rather than `requirements.txt` for
+that reason. The selected rules (`E,F,W,I,UP,B,SIM,RUF`, with `E501` off because
+the long prose comments here are deliberate) catch unused imports, import order and
+a handful of bug patterns. They do **not** include `ARG`, so an unused *argument*
+passes — which is a real gap in a codebase whose refactors tend to leave a
+parameter behind after its last use moves. Add `"ARG"` to `select` in
+`pyproject.toml` if you want that caught; otherwise the test suite is doing the
+load-bearing work here and the linter is a convenience.
+
 ### Layout
 
 | File | Role |
@@ -143,10 +153,49 @@ one hex means the dashboard silently tracks the wrong helicopter.
 | `app/main.py` | FastAPI routes, static-asset cache handling, startup validation |
 | `static/` | The dashboard itself: `index.html`, `app.js`, `style.css` |
 | `tests/` | Offline unit tests; `pyproject.toml` holds the pytest and ruff config |
+| `.gitattributes` | Forces LF line endings repo-wide, so a diff shows what changed rather than which machine wrote the file |
 
-Adding an aggregator means a subclass of `FallbackProvider` with a `fetch()` and
-an entry in `config.FALLBACK_ALIASES` / `fallback.build_providers`; nothing in the
-poller needs to change as long as the network returns the adsb.lol v2 shape.
+### Adding a polled aggregator
+
+A subclass of `FallbackProvider` implementing `fetch()`, plus an entry in
+`config.FALLBACK_ALIASES` and a branch in `fallback.build_providers()`. Nothing in
+the poller changes as long as the network returns the adsb.lol v2 shape
+(`{"now": …, "ac": [ … ]}` — `_batch` and `_feed_clock` handle both time units).
+
+```python
+class MyNetwork(FallbackProvider):
+    name = "mynetwork"                    # must match the FALLBACK_ALIASES value
+
+    def __init__(self, base_url: str, *, min_interval: float = 10.0) -> None:
+        # The base class holds only the rate limit and timeout; the endpoint is
+        # the subclass's business.
+        super().__init__(min_interval=min_interval, timeout=15.0)
+        self.base_url = base_url.rstrip("/")
+
+    async def fetch(self, client: httpx.AsyncClient, missing: list[str]) -> Batch:
+        resp = await self._get(client, f"{self.base_url}/{','.join(missing)}")
+        return _batch(resp.json())
+```
+
+If the endpoint puts the hex list in the URL path, batch it the way `AirplanesLive`
+does — an unbounded fleet eventually builds a URL the server rejects, and that
+failure is all-or-nothing.
+
+| Member | Contract |
+| --- | --- |
+| `name` | The source label that reaches the UI, and the key `FeederState` ranks by. Must equal the canonical name in `FALLBACK_ALIASES`, or precedence silently falls to last place |
+| `fetch(client, missing)` | Ask for these hexes and return a `Batch`. Called only when `due()`, and only with aircraft nothing higher-ranked has a fresh position for |
+| `self._get(client, url)` | **Use this, not `client.get`.** It applies the provider's timeout, charges the request against the rate limit whether or not it succeeded, and honors a 429's `Retry-After` |
+| `due(now)` / `defer(s, now=)` | The rate-limit clock. The poll loop calls `due()`; `_get` calls `defer()` for you |
+
+Neither `fetch()` nor `_get()` takes a `now`: the rate-limit clock is deliberately
+measured from when a request *finishes*, since a request can itself take most of the
+interval (a 15 s timeout against a 10 s limit), and dating the next slot from before
+it would quietly shrink the interval by however long the last one took.
+
+Whatever `fetch()` returns still cannot overwrite a fresher, higher-ranked position
+— `FeederState._accepts` decides that, not the provider. See
+[Which source wins](#notes).
 
 ## Using the dashboard
 
