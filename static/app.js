@@ -51,7 +51,13 @@
   }
 
   let pollMs = 1000;
-  let trailData = {}; // heli id -> [[lat, lon], ...] server-kept breadcrumb history
+  // heli id -> [[lat, lon, t], ...] breadcrumb history, synced incrementally.
+  // Timestamps are carried because they are what makes the sync work: they let us
+  // append only what is new, drop duplicates, and age out our own copy.
+  let trailData = {};
+  const trailEpoch = new Map(); // heli id -> server's trail epoch, to spot restarts
+  let trailMaxAge = 24 * 3600;  // overridden by the server's own retention rule
+  let trailMaxPoints = 9000;
   const selected = new Set();   // heli ids to keep framed; all selected by default
   let selectionInit = false;    // becomes true once we've seeded the default selection
   let focusId = null;           // if set, camera centers on just this heli (map-click clears it)
@@ -351,29 +357,71 @@
   // Status order within a group: live first, then stale, then no-signal.
   const STATUS_ORDER = { live: 0, stale: 1, no_signal: 2 };
 
+  // Rows are built once per aircraft and updated in place thereafter. The panel
+  // used to be rebuilt with `innerHTML = ""` on every tick, which reparsed every
+  // row and its SVG once a second and — the part that actually broke things —
+  // destroyed whatever the keyboard was focused on, making the panel impossible
+  // to operate without a mouse. Nodes now survive, so focus does too.
+  const rowCache = new Map();   // heli id -> { li, name, sub, alt, spd }
+  const groupCache = new Map(); // group name -> { li, caret, count }
+
+  // Rows are interactive, so they have to be reachable and operable by keyboard.
+  // They were <li> elements with a click listener and nothing else: no tab stop,
+  // no role, no key handling.
+  function makeActivatable(el, onActivate) {
+    el.tabIndex = 0;
+    el.setAttribute("role", "button");
+    el.addEventListener("click", onActivate);
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault(); // Space would otherwise scroll the panel
+        onActivate();
+      }
+    });
+  }
+
   function heliRow(ac) {
-    const li = document.createElement("li");
-    li.dataset.id = ac.id;
-    li.className = `heli ${ac.status}${selected.has(ac.id) ? " selected" : ""}`;
-    // Trail key: the legend for the map. Color and dash come from our own
-    // tables, never the feed, so they are safe to interpolate unescaped.
-    const { color, dashArray } = trailStyle(ac.id);
-    li.innerHTML = `
-      <span class="led"></span>
-      <svg class="trail-key" width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
-        <line x1="1" y1="5" x2="17" y2="5" stroke="${color}" stroke-width="3"
-              stroke-linecap="round"${dashArray ? ` stroke-dasharray="${dashArray}"` : ""} />
-      </svg>
-      <div>
-        <div class="name">${esc(label(ac))}</div>
-        <div class="sub">${esc(ac.type || "—")} · ${ageText(ac)}</div>
-      </div>
-      <div class="metric">
-        <div><b>${ac.on_ground ? "GND" : fmt(ac.altitude, 0)}</b> ft</div>
-        <div>${fmt(ac.ground_speed, 0)} kt</div>
-      </div>`;
-    li.addEventListener("click", () => toggleSelect(ac.id));
-    return li;
+    let row = rowCache.get(ac.id);
+    if (!row) {
+      const li = document.createElement("li");
+      li.dataset.id = ac.id;
+      // Trail key: the legend for the map. Color and dash come from our own
+      // tables, never the feed, so they are safe to interpolate unescaped.
+      const { color, dashArray } = trailStyle(ac.id);
+      li.innerHTML = `
+        <span class="led"></span>
+        <svg class="trail-key" width="18" height="10" viewBox="0 0 18 10" aria-hidden="true">
+          <line x1="1" y1="5" x2="17" y2="5" stroke="${color}" stroke-width="3"
+                stroke-linecap="round"${dashArray ? ` stroke-dasharray="${dashArray}"` : ""} />
+        </svg>
+        <div>
+          <div class="name"></div>
+          <div class="sub"></div>
+        </div>
+        <div class="metric">
+          <div><b class="alt"></b> ft</div>
+          <div class="spd"></div>
+        </div>`;
+      makeActivatable(li, () => toggleSelect(ac.id));
+      row = {
+        li,
+        name: li.querySelector(".name"),
+        sub: li.querySelector(".sub"),
+        alt: li.querySelector(".alt"),
+        spd: li.querySelector(".spd"),
+      };
+      rowCache.set(ac.id, row);
+    }
+    const on = selected.has(ac.id);
+    row.li.className = `heli ${ac.status}${on ? " selected" : ""}`;
+    row.li.setAttribute("aria-pressed", String(on));
+    // textContent, not innerHTML: it needs no escaping because it cannot be
+    // parsed as markup, which is the safer default for feed-supplied strings.
+    row.name.textContent = label(ac);
+    row.sub.textContent = `${ac.type || "—"} · ${ageText(ac)}`;
+    row.alt.textContent = ac.on_ground ? "GND" : fmt(ac.altitude, 0);
+    row.spd.textContent = `${fmt(ac.ground_speed, 0)} kt`;
+    return row.li;
   }
 
   // Group header: live/total count, a caret that hides the group's rows, and a
@@ -383,28 +431,41 @@
     const live = members.filter((m) => m.status === "live").length;
     const on = ids.filter((id) => selected.has(id)).length;
     const isCollapsed = collapsed.has(name);
-    const li = document.createElement("li");
-    li.className = `group ${on === ids.length ? "all" : on ? "some" : "none"}${isCollapsed ? " folded" : ""}`;
-    // The two controls do different things, so each says which it is — the
-    // caret folds the agency away, the header body frames it on the map.
-    li.innerHTML = `
-      <button class="caret" type="button" aria-expanded="${!isCollapsed}"
-              title="${isCollapsed ? `Show these ${ids.length} aircraft` : "Hide this agency's aircraft"}"
-              >${isCollapsed ? "▸" : "▾"}</button>
-      <div class="gname" title="Show or hide this agency on the map">${esc(name)}</div>
-      <div class="gcount">${live}/${ids.length} live</div>`;
-    li.querySelector(".caret").addEventListener("click", (e) => {
-      e.stopPropagation(); // the caret only folds; it must not change framing
-      toggleCollapse(name);
-    });
-    li.addEventListener("click", () => toggleGroup(ids));
-    return li;
+
+    let g = groupCache.get(name);
+    if (!g) {
+      const li = document.createElement("li");
+      // The two controls do different things, so each says which it is — the
+      // caret folds the agency away, the header body frames it on the map.
+      li.innerHTML = `
+        <button class="caret" type="button"></button>
+        <div class="gname" title="Show or hide this agency on the map"></div>
+        <div class="gcount"></div>`;
+      const caret = li.querySelector(".caret");
+      caret.addEventListener("click", (e) => {
+        e.stopPropagation(); // the caret only folds; it must not change framing
+        toggleCollapse(name);
+      });
+      caret.addEventListener("keydown", (e) => e.stopPropagation());
+      li.querySelector(".gname").textContent = name;
+      makeActivatable(li, () => toggleGroup(ids));
+      g = { li, caret, count: li.querySelector(".gcount") };
+      groupCache.set(name, g);
+    }
+    g.li.className = `group ${on === ids.length ? "all" : on ? "some" : "none"}${isCollapsed ? " folded" : ""}`;
+    g.li.setAttribute("aria-pressed", String(on === ids.length));
+    g.caret.textContent = isCollapsed ? "▸" : "▾";
+    g.caret.setAttribute("aria-expanded", String(!isCollapsed));
+    g.caret.title = isCollapsed ? `Show these ${ids.length} aircraft` : "Hide this agency's aircraft";
+    g.count.textContent = `${live}/${ids.length} live`;
+    return g.li;
   }
+
+  let lastOrderKey = "";
 
   function renderPanel(data) {
     const list = document.getElementById("fleet");
     const counts = { live: 0, stale: 0, no_signal: 0 };
-    list.innerHTML = "";
 
     const byGroup = new Map();
     for (const ac of data.aircraft) {
@@ -419,14 +480,37 @@
       ...[...byGroup.keys()].filter((n) => !groupOrder.includes(n)),
     ];
 
+    // Build the ordered node list, updating each row in place as we go.
+    const ordered = [];
+    const orderKey = [];
     for (const name of names) {
       const members = byGroup.get(name)
         .sort((a, b) => (STATUS_ORDER[a.status] ?? 3) - (STATUS_ORDER[b.status] ?? 3));
-      list.appendChild(groupRow(name, members));
+      ordered.push(groupRow(name, members));
+      orderKey.push(name);
       // Collapsing only folds the rows away — the group stays on the map.
       if (collapsed.has(name)) continue;
-      for (const ac of members) list.appendChild(heliRow(ac));
+      for (const ac of members) {
+        ordered.push(heliRow(ac));
+        orderKey.push(ac.id);
+      }
     }
+
+    // Only touch the DOM's structure when the order really changed. Re-appending
+    // nodes blurs whatever was focused, so doing it every second — when a status
+    // change actually reorders things only occasionally — is what made the panel
+    // unusable by keyboard. Restore focus when a reorder is unavoidable.
+    const key = orderKey.join("|");
+    if (key !== lastOrderKey) {
+      const active = document.activeElement;
+      const restore = active && list.contains(active) ? active : null;
+      list.replaceChildren(...ordered);
+      if (restore && list.contains(restore)) restore.focus();
+      lastOrderKey = key;
+    }
+    // Rows that no longer appear at all can leave the cache with them.
+    const present = new Set(orderKey);
+    for (const id of rowCache.keys()) if (!present.has(id)) rowCache.delete(id);
 
     document.getElementById("stat-live").textContent = counts.live || 0;
     document.getElementById("stat-stale").textContent = counts.stale || 0;
@@ -437,7 +521,32 @@
     conn.querySelector(".conn-text").textContent = data.poll_ok ? "feeder live" : "feeder down";
 
     document.getElementById("last-update").textContent = new Date(data.now * 1000).toLocaleTimeString();
-    document.getElementById("foot-meta").textContent = data.last_error ? `⚠ ${data.last_error}` : "";
+    document.getElementById("foot-meta").textContent = footMeta(data);
+  }
+
+  // What the footer says when nothing is on the map. "No signal" across the board
+  // has two very different causes and the dashboard used to show the same thing
+  // for both: an empty sky, or a roster whose hex codes match nothing in the feed.
+  // The server now reports what the feed carried, so we can tell them apart.
+  function footMeta(data) {
+    if (data.last_error) return `⚠ ${data.last_error}`;
+    const feed = data.feed;
+    if (!feed) return "";
+    const anyLive = data.aircraft.some((ac) => ac.status !== "no_signal");
+    if (anyLive || !data.poll_ok) return "";
+    // Whether "nothing has ever matched" is suspicious depends on how long we
+    // have been up, so the server makes that call — a parked fleet and a typo in
+    // the roster look identical until something flies.
+    if (feed.roster_suspect) {
+      return `⚠ feeder healthy (${feed.feed_aircraft} aircraft) but none of the ${data.tracked_count} tracked hexes have matched in ${Math.round(feed.uptime / 60)} min — check the roster`;
+    }
+    if (feed.feed_aircraft > 0) {
+      return `feeder healthy — ${feed.feed_aircraft} aircraft in range, none of them ours (fleet not transmitting)`;
+    }
+    if (feed.feed_aircraft === 0) {
+      return "⚠ feeder reachable but reporting no aircraft at all — check the receiver";
+    }
+    return "";
   }
 
   // Reflect a selection change immediately rather than waiting for the next
@@ -571,11 +680,25 @@
   }
 
   // ---- Poll loop ----------------------------------------------------------
+  // Self-scheduling rather than setInterval, for three reasons that all bite the
+  // same way: setInterval does not wait for the previous request, so a server
+  // answering slower than pollMs accumulates overlapping requests indefinitely;
+  // a fetch with no timeout can hang forever and stall the chain behind it; and a
+  // fixed interval keeps hammering a server that is down. Each delay is measured
+  // from when the last response landed, and failures back off.
+  const FETCH_TIMEOUT_MS = 15000;
+  const BACKOFF_MAX_MS = 30000;
+  let backoffMs = 0;
+
   async function tick() {
     try {
-      const res = await fetch("/api/aircraft", { cache: "no-store" });
+      const res = await fetch("/api/aircraft", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      backoffMs = 0;
       lastData = data;
       lastAircraft = data.aircraft;
       registerGroups(groupsFromAircraft(data.aircraft));
@@ -587,16 +710,81 @@
       renderMap(data.aircraft);
       renderPanel(data);
     } catch (err) {
+      // Double the wait each failure, so a dashboard left open against a stopped
+      // server settles to one request every 30s instead of one every second.
+      backoffMs = Math.min(backoffMs ? backoffMs * 2 : pollMs, BACKOFF_MAX_MS);
       const conn = document.getElementById("conn");
       conn.className = "conn bad";
-      conn.querySelector(".conn-text").textContent = "no server";
+      conn.querySelector(".conn-text").textContent =
+        err.name === "TimeoutError" ? "server slow" : "no server";
     }
+  }
+
+  // One chain per endpoint; each waits for its own response before scheduling
+  // the next, and shares the backoff so a down server quiets both.
+  function startLoop(fn, intervalMs) {
+    const again = async () => {
+      await fn();
+      setTimeout(again, Math.max(intervalMs, backoffMs));
+    };
+    setTimeout(again, Math.max(intervalMs, backoffMs));
+  }
+
+  // Cursors tell the server what we already hold, so it sends only what is new.
+  // One per aircraft rather than a single watermark: a heli that stops reporting
+  // would otherwise pin a shared cursor and drag every trail back to a full send.
+  const trailCursors = () =>
+    Object.keys(trailData)
+      .filter((id) => trailData[id].length && trailEpoch.has(id))
+      .map((id) => {
+        const newest = trailData[id][trailData[id].length - 1][2];
+        return `${id}:${trailEpoch.get(id)}:${newest}`;
+      })
+      .join(",");
+
+  // Keep our copy inside the server's own retention rules. The server prunes its
+  // trails by age and length; since we append rather than refetch, nothing would
+  // otherwise stop ours from growing for as long as the tab stays open.
+  function pruneTrail(pts, now) {
+    const cutoff = now - trailMaxAge;
+    let i = 0;
+    while (i < pts.length && pts[i][2] < cutoff) i++;
+    if (i) pts.splice(0, i);
+    if (pts.length > trailMaxPoints) pts.splice(0, pts.length - trailMaxPoints);
+    return pts;
   }
 
   async function fetchTrails() {
     try {
-      const res = await fetch("/api/trails", { cache: "no-store" });
-      if (res.ok) trailData = await res.json();
+      const cur = trailCursors();
+      const res = await fetch("/api/trails" + (cur ? `?cur=${encodeURIComponent(cur)}` : ""),
+                              { cache: "no-store", signal: AbortSignal.timeout(20000) });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (typeof data.max_age === "number") trailMaxAge = data.max_age;
+      if (typeof data.max_points === "number") trailMaxPoints = data.max_points;
+
+      const live = new Set(data.ids || []);
+      // `ids` is authoritative. An incremental reply omits unchanged trails, so
+      // absence from `trails` cannot mean "gone" — only absence from `ids` does.
+      for (const id of Object.keys(trailData)) {
+        if (!live.has(id)) { delete trailData[id]; trailEpoch.delete(id); }
+      }
+      const replace = new Set(data.full || []);
+      for (const [id, pts] of Object.entries(data.trails || {})) {
+        if (replace.has(id) || !trailData[id]) {
+          trailData[id] = pts.slice();
+        } else {
+          // Append only genuinely newer points; a cursor slightly behind the
+          // server costs a few duplicates rather than a corrupted trail.
+          const last = trailData[id][trailData[id].length - 1];
+          const lastT = last ? last[2] : -Infinity;
+          for (const p of pts) if (p[2] > lastT) trailData[id].push(p);
+        }
+      }
+      for (const [id, epoch] of Object.entries(data.epochs || {})) trailEpoch.set(id, epoch);
+      const now = data.now || Date.now() / 1000;
+      for (const id of Object.keys(trailData)) pruneTrail(trailData[id], now);
     } catch { /* keep last trails on a transient error */ }
   }
 
@@ -623,8 +811,8 @@
 
     await fetchTrails();
     await tick();
-    setInterval(tick, pollMs);
-    setInterval(fetchTrails, TRAILS_MS);
+    startLoop(tick, pollMs);
+    startLoop(fetchTrails, TRAILS_MS);
   }
 
   init();

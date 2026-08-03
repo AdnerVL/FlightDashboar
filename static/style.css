@@ -122,6 +122,16 @@ html, body {
   border-color: var(--border);
 }
 .group .caret:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Heli rows and group headers are real controls (role=button, tab stops), so
+   they need a focus ring of their own. Without one, tabbing through the panel
+   moves an invisible cursor — which is the same as not being reachable at all.
+   `:focus-visible` keeps the ring off mouse clicks. */
+.heli:focus-visible,
+.group:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
 /* A folded agency is still a real row — dim the name so it reads as put away
    rather than missing, and keep its counts on screen. */
 .group.folded .gname { color: var(--muted); }

@@ -5,7 +5,7 @@ OpenStreetMap view. It reads ADS-B positions from your feeder's
 `aircraft.json` (readsb / dump1090-fa format), filters to the tracked
 Mode-S hex codes, and serves a live map + status panel.
 
-```
+```text
  feeder (aircraft.json)  ──poll 1s──▶  FastAPI backend  ──HTTP──▶  Leaflet dashboard
         + basic auth                 (filters the tracked fleet)    (OpenStreetMap)
                                           ▲
@@ -31,7 +31,7 @@ once at import, so **any `.env` edit needs a server restart** to take effect:
 | --- | --- |
 | `FEEDER_URL` | URL of the feeder's `aircraft.json` |
 | `FEEDER_USER` / `FEEDER_PASS` | HTTP basic auth for the feeder (optional) |
-| `POLL_INTERVAL` | Seconds between feeder polls (default `1.0`) |
+| `POLL_INTERVAL` | Seconds between feeder polls (default `1.0`). A ceiling on the rate, not a guarantee — if one round trip costs more than this, that is the real interval. See Notes |
 | `HELI_HEXES` | Comma-separated aircraft to track: US tail numbers (`N12345`, converted to their ICAO hex and also matched on callsign) and/or 6-char Mode-S hex codes. Order sets the trail colors — see Notes. Ignored when `fleet.json` exists |
 | `FALLBACK_ENABLED` | `true` to fill in helis the local receiver can't hear from an aggregator |
 | `FALLBACK_PROVIDERS` | Which fallbacks are on: `adsbiq` (the zone stream), `airplanes.live` (polled). Order applies to the polled ones (default `adsbiq,airplanes.live`) |
@@ -86,6 +86,11 @@ the server — a stray comma shouldn't ground a dashboard whose helicopters are
 in the air. Both are read once at startup, so **editing either means a
 restart.**
 
+A `fleet.json` that *parses* but lists no aircraft means an **empty fleet**, not a
+fallback to `HELI_HEXES`: the file existing is the operator's answer, and quietly
+reinstating whatever `HELI_HEXES` still held would put a fleet back on the map that
+had just been removed. The distinction is "file absent" versus "file empty".
+
 ## Run
 
 ```bash
@@ -100,20 +105,48 @@ Then open `http://<host>:<LISTEN_PORT>/` (default `http://localhost:8000/`).
 Restarting is cheap but not free: trails live in memory only, so every
 breadcrumb history starts over (see Notes).
 
+**Startup refuses a fatal misconfiguration** rather than limping. An unset or
+non-HTTP `FEEDER_URL`, a `POLL_INTERVAL` of zero, an out-of-range port or station
+coordinate all stop the server with the setting named. Survivable problems are
+logged and started anyway: an empty roster, an aircraft with no resolvable hex
+(callsign-only matching rarely works, since most feeds don't broadcast a
+registration), or `FALLBACK_ENABLED=true` naming no usable provider. The resolved
+config is logged at startup with the feeder URL's credentials stripped.
+
+### Tests
+
+```bash
+pip install -e ".[dev]"
+python -m pytest          # 118 tests, ~3s
+python -m ruff check .
+```
+
+The suite is entirely offline and deterministic — no network, no sleeping, no
+reading the operator's real `.env`. That is what the `cfg` parameter on
+`build_providers`, `build_stream`, `poll_loop` and `_poll_feeder` is for: each test
+builds the `Settings` it needs instead of arranging environment variables before
+the first import.
+
+`app/nnumber.py` is checked by walking **every** valid US N-number (915,399 of
+them) and asserting the mapping is injective and covers `a00001`–`adf7c7` exactly.
+Injectivity is the property that matters operationally: two aircraft colliding on
+one hex means the dashboard silently tracks the wrong helicopter.
+
 ### Layout
 
 | File | Role |
 | --- | --- |
-| `app/config.py` | Reads `.env` and `fleet.json` once at import into one `settings` object |
-| `app/poller.py` | The polling loop, the feed→dashboard shape mapping, and the in-memory state (positions, trails, staleness) |
+| `app/config.py` | Reads `.env` and `fleet.json` once at import into one `settings` object; also URL redaction, fallback-name canonicalization, and config validation |
+| `app/poller.py` | The polling loop, the feed→dashboard shape mapping, and the in-memory state (positions, trails, staleness, feed diagnostics) |
 | `app/fallback.py` | The ADSBiq zone WebSocket client (connect, reconnect, patch merging) and one class per polled aggregator, each holding its own rate limit. Speaks to the networks only — the poller does the matching and bookkeeping |
 | `app/nnumber.py` | US tail number → ICAO hex conversion |
-| `app/main.py` | FastAPI routes and static-asset cache handling |
+| `app/main.py` | FastAPI routes, static-asset cache handling, startup validation |
 | `static/` | The dashboard itself: `index.html`, `app.js`, `style.css` |
+| `tests/` | Offline unit tests; `pyproject.toml` holds the pytest and ruff config |
 
 Adding an aggregator means a subclass of `FallbackProvider` with a `fetch()` and
-an entry in `_ALIASES` / `_build`; nothing in the poller needs to change as long
-as the network returns the adsb.lol v2 shape.
+an entry in `config.FALLBACK_ALIASES` / `fallback.build_providers`; nothing in the
+poller needs to change as long as the network returns the adsb.lol v2 shape.
 
 ## Using the dashboard
 
@@ -143,10 +176,101 @@ looking at the same dashboard.
 | Endpoint | Description |
 | --- | --- |
 | `GET /` | The dashboard UI, with its asset URLs mtime-stamped |
-| `GET /api/aircraft` | Current state of every tracked helicopter, each tagged with its group |
-| `GET /api/trails` | Breadcrumb history per helicopter |
-| `GET /api/health` | Poller status / last error, plus which fallbacks are configured |
+| `GET /api/aircraft` | Current state of every tracked helicopter, each tagged with its group, plus a `feed` block (see [Feed diagnostics](#feed-diagnostics)) |
+| `GET /api/trails` | Breadcrumb history per helicopter. **Incremental** — see below |
+| `GET /api/health` | Poller status / last error / feed diagnostics, plus which fallbacks are configured. **`503` when degraded** |
 | `GET /api/config` | Non-secret settings the UI needs: the tracked list, the groups in slot order, and the active fallback providers. Never the feeder credentials or the ADSBiq token |
+
+`GET /api/health` returns **`200` only when the last feeder poll succeeded and
+both background tasks are alive**; otherwise `503` with `status: "degraded"` and a
+`task_failure` string. The status code carries the verdict on purpose: a body-only
+`poll_ok: false` behind a `200` is not something an external monitor can act on
+without parsing JSON. A background task that dies is reported here too — the app
+would otherwise keep serving a frozen snapshot that reads as merely stale, with
+the real cause visible nowhere.
+
+`GET /api/trails` is incremental. Pass `?cur=` as comma-separated
+`id:epoch:timestamp` items describing what you already hold, and only newer points
+come back; omit it for a full send. Points are `[lat, lon, t]`.
+
+```http
+GET /api/trails?cur=N213LC:0:1785777358.8,N911AF:2:1785777301.2
+```
+
+| Response key | Meaning |
+| --- | --- |
+| `ids` | **Authoritative** list of aircraft that currently have a trail. An incremental reply omits unchanged trails, so absence from `trails` cannot mean "deleted" — only absence from `ids` does |
+| `trails` | `id → [[lat, lon, t], …]`, only points newer than your cursor |
+| `full` | Ids sent whole; **replace** rather than append |
+| `epochs` | `id → epoch`. Send it back in the next cursor |
+| `max_age` / `max_points` | The server's own retention rule, so a client can prune its copy the same way |
+
+An aircraft's **epoch** changes when its trail was discarded and restarted rather
+than extended (a 30-minute contact gap, or a future-stamped point being purged).
+An append cannot express that — the client is holding a finished flight — so those
+are sent whole and listed in `full`.
+
+Cursors are **per aircraft rather than one shared watermark**: a helicopter that
+stops reporting would otherwise pin a single watermark and drag every other trail
+back to a full send.
+
+Why it is incremental at all: the old endpoint returned every point of every trail
+and the client refetched the lot every ten seconds. At the configured cap that is
+271 KiB per aircraft — about **4 MiB per response** for a full fleet, ~1.5 GiB/hour
+for one open tab — and roughly **96 ms of `json.dumps`** per request, on the same
+event loop that is supposed to be polling the feeder once a second. Trails are
+append-only, so nearly all of it was history the client already had.
+
+## Feed diagnostics
+
+**Every aircraft reading "no signal" has two completely different causes, and the
+dashboard used to show the same thing for both:** the fleet isn't transmitting, or
+the roster's hex codes match nothing in the feed. A healthy feeder and a wrong
+roster look identical from the outside — `poll_ok: true`, nineteen grey cards.
+
+`/api/aircraft` and `/api/health` therefore report a `feed` block:
+
+| Field | Meaning |
+| --- | --- |
+| `feed_aircraft` | Aircraft in the last feeder response — the receiver's whole view, not just ours |
+| `feed_matched` | How many of those were on the roster |
+| `matched_total` | Cumulative matches since startup |
+| `last_match_time` | When anything on the roster was last seen |
+| `never_matched` | Tracked ids that have **never** matched since startup |
+| `uptime` | Seconds since the poller started |
+| `roster_suspect` | The server's judgement that the hexes are actually wrong (see below) |
+
+Read it like this:
+
+| Symptom | Meaning |
+| --- | --- |
+| `roster_suspect: true` | **The roster is wrong.** The receiver hears plenty, none of it is ours, and enough time has passed that it should have been. Check the hex codes in `never_matched` |
+| `feed_aircraft` > 0, `matched_total` > 0, all cards grey now | The fleet is simply **not flying** — the roster is proven correct by past matches |
+| `feed_aircraft` = 0 | The **receiver** hears nothing at all — antenna, or `FEEDER_URL` pointing at a dead feed |
+| `poll_ok: false` | We can't reach the feeder. The reason is in `last_error` |
+
+The footer says which of these it is rather than leaving the panel silent, and
+`never_matched` names the specific aircraft to check.
+
+**Why `roster_suspect` is time-gated.** A hex is only provable *wrong* by a match
+that never happens — a parked helicopter and a typo are indistinguishable until it
+flies. So "nothing has ever matched" is the *normal* state immediately after a
+restart, and treating it as an accusation would fire on every restart of a fleet
+that happens to be on the ground. The flag needs `ROSTER_SUSPECT_AFTER_S`
+(30 minutes) of uptime first, and one past match clears it permanently. A false
+accusation here sends someone auditing hex codes that were correct all along.
+
+To check a roster against reality without waiting for a helicopter to fly, ask an
+aggregator for the hexes directly — anything it returns is currently airborne, so an
+empty answer means "none flying", not "wrong hex":
+
+```bash
+curl "https://api.airplanes.live/v2/hex/a1c5a4,ac9a68" | python -m json.tool
+```
+
+If a hex comes back with a **different** registration than the tail you expect, that
+is the typo. See also the mismatch warning under [Fleet groups](#fleet-groups),
+which catches a pinned `hex` that disagrees with the tail number at startup.
 
 ## Notes
 
@@ -174,7 +298,33 @@ looking at the same dashboard.
 - **Trail history** is kept in memory by the poller: a point at most every 10 s,
   holding 24 h (capped at 9000 points per aircraft), and cleared for anything
   offline longer than 30 minutes. It is **not persisted — restarting the server
-  starts every trail over.**
+  starts every trail over.** The client syncs it incrementally and prunes its own
+  copy by the server's `max_age` / `max_points`, since it appends rather than
+  refetches — see [API](#api).
+- **The client polls in a self-scheduling chain, not on `setInterval`.** Three
+  failure modes share one cause: `setInterval` doesn't wait for the previous
+  request, so a server answering slower than the interval accumulates overlapping
+  requests indefinitely; a `fetch` with no timeout can hang forever behind them;
+  and a fixed interval keeps hammering a server that is down. Each delay is now
+  measured from when the last response landed, requests carry a 15 s
+  `AbortSignal.timeout`, and failures back off by doubling to 30 s — so a
+  dashboard left open against a stopped server settles to one request every 30 s
+  instead of one a second.
+- **Errors shown in the browser are redacted.** httpx writes the full request URL
+  into its exception messages, and `last_error` is published unauthenticated by
+  `/api/aircraft` and `/api/health` on a server that binds `0.0.0.0` by default —
+  so a single 401 from the feeder would otherwise hand any caller on the LAN the
+  receiver's private hostname and any token in its query string. The whole URL is
+  replaced with `<feeder>`, host included: the message's useful part is *what*
+  failed, and an operator who needs the address has the log, where the full
+  exception is written unredacted.
+- **The fleet panel is keyboard-operable.** Rows and group headers are real
+  controls (`role="button"`, tab stops, Enter/Space, a `:focus-visible` ring).
+  They previously had a click listener and nothing else, so they were unreachable
+  without a mouse — and the panel was rebuilt with `innerHTML = ""` on every tick,
+  which destroyed whatever was focused once a second. Rows are now built once per
+  aircraft and updated in place, and the list is only reordered when the order
+  actually changes, with focus restored across it.
 - **Internet**: map tiles come from `tile.openstreetmap.org` and Leaflet from
   a CDN, so the browser needs outbound internet. For a fully air-gapped LAN,
   vendor Leaflet locally and point the tile layer at a self-hosted tile server.
@@ -211,11 +361,19 @@ looking at the same dashboard.
   - **Zone radius is a coverage limit.** 250 nm of Fruitland Park covers every
     Florida agency in the roster and nothing near Lake County, Indiana — those
     aircraft are reached by airplanes.live, which is why both are configured.
-  - **airplanes.live** takes every missing hex in one comma-separated request,
-    every `FALLBACK_MIN_INTERVAL` seconds. Sustained 1/s polling gets a 429 with
-    a ~10 s `Retry-After` — which the provider honors on its own — and buys
-    nothing, since the aircraft it is asked about are exactly the ones no faster
-    source can see at all.
+  - **airplanes.live** is asked for the missing hexes every
+    `FALLBACK_MIN_INTERVAL` seconds, in **batches of 30**. The hex list rides in
+    the URL path, so an unbounded fleet eventually builds a URL the server
+    rejects — and that failure is all-or-nothing: one over-long request means
+    *zero* fallback coverage rather than partial. Batching also isolates the
+    failure, so one rejected batch doesn't discard the ones that answered.
+    Sustained 1/s polling gets a 429 with a ~10 s `Retry-After` — which the
+    provider honors on its own — and buys nothing, since the aircraft it is asked
+    about are exactly the ones no faster source can see at all. Its rate-limit
+    clock is dated from when a request *finishes*, not when the poll cycle began:
+    a 15 s timeout against a 10 s limit would otherwise quietly shrink the
+    interval by however long the last request took, which is exactly when a
+    provider is slow because it is already unhappy with us.
 - **"feeder down" means our poll failed, not that the receiver is dead.** The
   badge is just `poll_ok`, so a healthy feeder that is merely *far away* reads
   the same as an unplugged one — the reason is in the footer (`⚠ ConnectTimeout`),
@@ -225,10 +383,19 @@ looking at the same dashboard.
   milliseconds on the tailnet proper. `FEEDER_CONNECT_TIMEOUT_S` /
   `FEEDER_READ_TIMEOUT_S` in `app/poller.py` are sized for that cold start and are
   intentionally independent of `POLL_INTERVAL` — patience belongs to the network
-  path, not to how often the path is walked. Note that a path this slow cannot
-  sustain `POLL_INTERVAL=1.0` anyway: the loop settles at whatever one round trip
-  costs. Putting the dashboard on the tailnet is the real fix; the timeout only
-  stops a slow path from looking like a broken one.
+  path, not to how often the path is walked. Putting the dashboard on the tailnet
+  is the real fix; the timeout only stops a slow path from looking like a broken
+  one.
+- **A path this slow cannot sustain `POLL_INTERVAL=1.0`,** and the interval then
+  becomes a fiction: the loop runs flat out at whatever one round trip costs and
+  the sleep is zero. Measured over Funnel: ~12 s for the first request, then
+  **~2.2 s warm** once the connection is pooled. So a configured `1.0` really
+  polls about every 2.2 s. This is now said out loud — the first overrunning cycle
+  logs a warning naming the measured duration and suggesting an interval, and
+  `last_poll_duration` is reported by `/api/aircraft` and `/api/health`. The
+  symptom otherwise was just "positions look older than `POLL_INTERVAL` suggests"
+  with nothing pointing at why. Setting `POLL_INTERVAL` to roughly 1.5× the warm
+  round trip stops the loop spinning without costing freshness it never had.
 - **Feed clocks are not in the same unit.** airplanes.live reports `now` in
   **milliseconds**; the ADSBiq stream and readsb's `aircraft.json` report
   seconds, and nothing in the payload says which. `fallback._feed_clock`

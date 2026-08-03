@@ -14,10 +14,11 @@ import asyncio
 import logging
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
-from .config import TrackedHeli, settings
+from .config import Settings, TrackedHeli, settings
 from .fallback import AdsbIqZoneStream, FallbackProvider, build_providers, canonical_providers
 
 log = logging.getLogger("poller")
@@ -28,6 +29,11 @@ STALE_AFTER_S = 30.0
 LOCAL_SOURCE = "local"
 # Drop a cached helicopter entirely if we have not seen a position in this long.
 FORGET_AFTER_S = 900.0
+# How long the process must have been up before "nothing on the roster has ever
+# matched" is treated as evidence the roster is wrong rather than evidence the
+# fleet is parked. Generous on purpose: a false accusation here sends someone
+# auditing hex codes that were correct all along.
+ROSTER_SUSPECT_AFTER_S = 30 * 60
 
 # --- Feeder request timeouts ---
 # How patient one request to the feeder is, deliberately *not* derived from
@@ -124,22 +130,44 @@ class FeederState:
     hex), so out-of-range helis still appear and display order is preserved.
     """
 
-    def __init__(self, helis: list[TrackedHeli]) -> None:
+    def __init__(self, helis: list[TrackedHeli], provider_order: list[str] | None = None) -> None:
         self.helis = helis
         # Lookups from feed identifiers back to a tracked heli id.
         self._by_hex = {h.hex: h.id for h in helis if h.hex}
         self._by_callsign = {cs: h.id for h in helis for cs in h.callsigns}
-        # Source precedence: the receiver, then the fallbacks as configured.
-        self._source_rank = {
-            name: i for i, name in enumerate([LOCAL_SOURCE, *canonical_providers()])
-        }
+        # Source precedence: the receiver, then the fallbacks as configured. Passed
+        # in rather than read from the global config so this class is constructible
+        # in a test without arranging the environment first.
+        order = provider_order if provider_order is not None else canonical_providers()
+        self._source_rank = {name: i for i, name in enumerate([LOCAL_SOURCE, *order])}
         self.aircraft: dict[str, dict[str, Any]] = {}  # heli id -> latest normalized entry
         self.trails: dict[str, list[list[float]]] = {}  # heli id -> [[lat, lon, t], ...]
+        # Bumped whenever a trail is discarded rather than extended. The client
+        # syncs trails incrementally, so it needs to know the difference between
+        # "here are more points" and "forget what you had, this is a new flight".
+        self.trail_epoch: dict[str, int] = {}
         self.last_contact: dict[str, float] = {}        # heli id -> time of last fresh position
         self.last_poll_ok: bool = False
         self.last_poll_time: float | None = None
+        self.last_poll_duration: float | None = None
         self.last_error: str | None = None
         self.feeder_now: float | None = None
+        # --- Feed observability -------------------------------------------------
+        # Every tracked helicopter reading "no signal" has two very different
+        # causes — nothing is flying, or nothing is matching — and the dashboard
+        # could not tell them apart. These counters can: a feed carrying hundreds
+        # of aircraft while `matched_total` stays at zero means the roster's hexes
+        # are wrong, not that the fleet is parked.
+        self.feed_aircraft_count: int = 0       # aircraft in the last feeder response
+        self.feed_matched_count: int = 0        # of those, ones on our roster
+        self.matched_total: int = 0             # cumulative matches since startup
+        self.last_match_time: float | None = None
+        self.matched_ever: set[str] = set()     # heli ids matched at least once
+        # "Nothing has ever matched" only means something once enough time has
+        # passed that a match would be expected. Immediately after a restart it is
+        # the normal state of a parked fleet, and a diagnostic that cries wolf on
+        # every restart is one nobody reads by the time it is right.
+        self.started_at: float = time.time()
 
     def match(self, ac: dict[str, Any]) -> str | None:
         """Return the tracked heli id this feed entry belongs to, or None."""
@@ -188,9 +216,11 @@ class FeederState:
             "now": now,
             "poll_ok": self.last_poll_ok,
             "last_poll_time": self.last_poll_time,
+            "last_poll_duration": self.last_poll_duration,
             "last_error": self.last_error,
             "feeder_now": self.feeder_now,
             "tracked_count": len(self.helis),
+            "feed": self.feed_status(),
             "aircraft": items,
         }
 
@@ -240,7 +270,15 @@ class FeederState:
     def ingest(self, entries: list[dict[str, Any]]) -> None:
         for ac in entries:
             heli_id = self.match(ac)
-            if heli_id and ac.get("lat") is not None and self._accepts(heli_id, ac):
+            if heli_id is None:
+                continue
+            # Counted on a match, not on an accepted position: "we can see this
+            # helicopter" and "this source won the arbitration" are different
+            # facts, and it is the first one that tells you the roster is right.
+            self.matched_total += 1
+            self.matched_ever.add(heli_id)
+            self.last_match_time = time.time()
+            if ac.get("lat") is not None and self._accepts(heli_id, ac):
                 self.aircraft[heli_id] = ac
                 self._record_trail(heli_id, ac)
         # Forget positions we have not refreshed in a long time.
@@ -250,16 +288,24 @@ class FeederState:
             if pt is not None and (now - pt) > FORGET_AFTER_S:
                 del self.aircraft[hid]
 
+    def _bump_epoch(self, heli_id: str) -> None:
+        """Mark this trail's history as discontinuous with what a client holds."""
+        self.trail_epoch[heli_id] = self.trail_epoch.get(heli_id, 0) + 1
+
     def _record_trail(self, heli_id: str, ac: dict[str, Any]) -> None:
         lat, lon = ac.get("lat"), ac.get("lon")
         if lat is None or lon is None:
             return
         now = time.time()
-        t = ac.get("position_time") or now
+        pt = ac.get("position_time")
+        # `is None`, not truthiness: a position_time of 0.0 is a real timestamp,
+        # and every other staleness check in this file spells it this way.
+        t = now if pt is None else pt
         prev = self.last_contact.get(heli_id)
         # A long gap since the last contact means a new flight: start a fresh trail.
         if prev is not None and (t - prev) > TRAIL_GAP_RESET_S:
             self.trails.pop(heli_id, None)
+            self._bump_epoch(heli_id)
         self.last_contact[heli_id] = t
 
         trail = self.trails.setdefault(heli_id, [])
@@ -274,6 +320,9 @@ class FeederState:
             stale = sum(1 for p in trail if p[2] > now)
             log.warning("Dropping %d future-stamped trail point(s) for %s", stale, heli_id)
             trail[:] = [p for p in trail if p[2] <= now]
+            # Points a client may already hold have just ceased to exist, and an
+            # incremental sync can only add. Force it to re-fetch this trail.
+            self._bump_epoch(heli_id)
 
         last = trail[-1] if trail else None
         # Sample at most every TRAIL_MIN_INTERVAL_S, and skip unchanged positions.
@@ -297,21 +346,135 @@ class FeederState:
             lc = self.last_contact.get(hid)
             if lc is None or (now - lc) > TRAIL_GAP_RESET_S:
                 del self.trails[hid]
+                self._bump_epoch(hid)
 
-    def trails_snapshot(self) -> dict[str, list[list[float]]]:
-        """Per-heli breadcrumb points as [lat, lon] pairs, for the map."""
-        return {hid: [[p[0], p[1]] for p in pts] for hid, pts in self.trails.items() if pts}
+    def trails_snapshot(self, cursors: dict[str, tuple[int, float]] | None = None) -> dict[str, Any]:
+        """Breadcrumb points, sent incrementally against a client's cursors.
+
+        This used to return every point of every trail, and the client refetched
+        the lot every ten seconds. At the configured cap that is 271 KiB per
+        aircraft — about 4 MiB per response for a full fleet, ~1.5 GiB/hour for a
+        single open tab — and roughly 96 ms of ``json.dumps`` per request on the
+        same event loop that is supposed to be polling the feeder once a second.
+        Trails are append-only, so almost all of that was history the client
+        already had.
+
+        A cursor is ``id -> (epoch, newest point time)``, so each aircraft is
+        tracked separately: one helicopter going quiet cannot pin a shared
+        watermark and drag every other trail back to a full send. Points are
+        returned as ``[lat, lon, t]`` — the timestamp travels now, because it is
+        what lets the client append, dedupe and age out its own copy.
+
+        A trail whose ``epoch`` has moved was discarded and restarted rather than
+        extended, so it is sent whole and flagged in ``full``: an incremental
+        reply can only add points, and the client's copy is of a finished flight.
+        """
+        cursors = cursors or {}
+        out: dict[str, list[list[float]]] = {}
+        full: list[str] = []
+        for hid, pts in self.trails.items():
+            if not pts:
+                continue
+            epoch = self.trail_epoch.get(hid, 0)
+            cursor = cursors.get(hid)
+            if cursor is None or cursor[0] != epoch:
+                out[hid] = [[p[0], p[1], p[2]] for p in pts]
+                full.append(hid)
+                continue
+            fresh = [[p[0], p[1], p[2]] for p in pts if p[2] > cursor[1]]
+            if fresh:
+                out[hid] = fresh
+        return {
+            "now": time.time(),
+            # Authoritative list of aircraft that currently have a trail. An
+            # incremental reply omits unchanged trails, so absence from `trails`
+            # cannot mean "deleted" — this is what tells the client to drop one.
+            "ids": [hid for hid, pts in self.trails.items() if pts],
+            "epochs": {hid: self.trail_epoch.get(hid, 0) for hid, pts in self.trails.items() if pts},
+            "trails": out,
+            "full": full,
+            "max_age": TRAIL_MAX_AGE_S,
+            "max_points": TRAIL_MAX_POINTS,
+        }
+
+    def feed_status(self) -> dict[str, Any]:
+        """What the feed is carrying versus what we recognize in it.
+
+        The question this answers is the one the dashboard could not: when every
+        card says "no signal", is the sky empty or is the roster wrong?
+
+        ``uptime`` travels with it because the answer depends on it. A helicopter
+        that is merely parked and one whose hex is a typo are indistinguishable
+        until it flies, so "nothing has ever matched" is only evidence of a bad
+        roster after long enough that a match would be expected — and
+        ``roster_suspect`` is that judgement, made once, here, rather than
+        re-derived by every consumer.
+        """
+        uptime = time.time() - self.started_at
+        return {
+            "feed_aircraft": self.feed_aircraft_count,
+            "feed_matched": self.feed_matched_count,
+            "matched_total": self.matched_total,
+            "last_match_time": self.last_match_time,
+            "never_matched": [h.id for h in self.helis if h.id not in self.matched_ever],
+            "uptime": uptime,
+            "roster_suspect": bool(
+                self.helis
+                and self.matched_total == 0
+                and self.feed_aircraft_count > 0
+                and uptime > ROSTER_SUSPECT_AFTER_S
+            ),
+        }
 
 
-async def _poll_feeder(client: httpx.AsyncClient, state: FeederState) -> None:
-    resp = await client.get(settings.feeder_url, auth=settings.feeder_auth or httpx.USE_CLIENT_DEFAULT)
+async def _poll_feeder(client: httpx.AsyncClient, state: FeederState, cfg: Settings = settings) -> None:
+    resp = await client.get(cfg.feeder_url, auth=cfg.feeder_auth or httpx.USE_CLIENT_DEFAULT)
     resp.raise_for_status()
     data = resp.json()
     feed_now = _num(data.get("now")) or time.time()
     state.feeder_now = feed_now
-    # Normalize everything, then let ingest() match on hex or callsign.
-    entries = [normalize(ac, source=LOCAL_SOURCE, feed_now=feed_now) for ac in data.get("aircraft", [])]
-    state.ingest(entries)
+    raw = data.get("aircraft") or []
+    # `tracked_raw` first. aircraft.json is everything the receiver can hear —
+    # hundreds of aircraft — and normalizing all of them to find sixteen
+    # helicopters is, as that method's own docstring says, most of the work done
+    # for nothing. The fallback and stream paths already pre-filtered; this one
+    # was the outlier.
+    mine = [ac for ac in raw if state.tracked_raw(ac)]
+    state.feed_aircraft_count = len(raw)
+    state.feed_matched_count = len(mine)
+    state.ingest([normalize(ac, source=LOCAL_SOURCE, feed_now=feed_now) for ac in mine])
+
+
+# Stand-in for the feeder URL in anything a browser can read.
+FEEDER_PLACEHOLDER = "<feeder>"
+
+
+def _client_safe_error(exc: Exception, cfg: Settings = settings) -> str:
+    """An error string fit to hand to a browser.
+
+    httpx writes the full request URL into its exception messages, e.g. ``Client
+    error '401 Unauthorized' for url 'https://host/path?token=abc'``, and that
+    string is published unauthenticated by /api/aircraft and /api/health on a
+    server that binds 0.0.0.0 by default.
+
+    The whole URL goes, host included — not just the query string. The point of
+    the message here is *what* went wrong, which survives redaction intact; the
+    host is exactly the internal-topology detail that should not travel to an
+    unauthenticated caller, and an operator who needs it has the log, where the
+    full exception is written unredacted.
+
+    Only the first line is kept, because httpx appends a documentation link that
+    is noise in a dashboard footer.
+    """
+    detail = str(exc).split("\n", 1)[0]
+    if cfg.feeder_url:
+        detail = detail.replace(cfg.feeder_url, FEEDER_PLACEHOLDER)
+        # Fall back to the host alone: some exceptions carry a normalized URL
+        # rather than the configured string, so an exact match is not enough.
+        host = urlsplit(cfg.feeder_url).hostname
+        if host:
+            detail = detail.replace(host, FEEDER_PLACEHOLDER)
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 def _missing_hexes(state: FeederState, now: float | None = None) -> list[str]:
@@ -358,7 +521,7 @@ async def _poll_fallback(
             if state.tracked_raw(ac)
         ]
         state.ingest(entries)
-        missing = _missing_hexes(state)
+        missing = _missing_hexes(state, now)
 
 
 async def stream_fallback(state: FeederState, stream: AdsbIqZoneStream) -> None:
@@ -377,12 +540,16 @@ async def stream_fallback(state: FeederState, stream: AdsbIqZoneStream) -> None:
     await stream.run(state.tracked_raw, handle)
 
 
-async def poll_loop(state: FeederState) -> None:
+async def poll_loop(state: FeederState, cfg: Settings = settings) -> None:
     """Run forever: poll the feeder (and fallbacks) every POLL_INTERVAL seconds."""
     timeout = httpx.Timeout(FEEDER_READ_TIMEOUT_S, connect=FEEDER_CONNECT_TIMEOUT_S)
-    providers = build_providers() if settings.fallback_enabled else []
+    providers = build_providers(cfg) if cfg.fallback_enabled else []
+    slow_warned = False
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        log.info("Polling %s every %.1fs for %d helis", settings.feeder_url, settings.poll_interval, len(state.helis))
+        log.info(
+            "Polling %s every %.1fs for %d helis",
+            cfg.feeder_url_safe, cfg.poll_interval, len(state.helis),
+        )
         if providers:
             log.info(
                 "Fallbacks: %s",
@@ -396,13 +563,19 @@ async def poll_loop(state: FeederState) -> None:
             # Sharing one try meant an unreachable feeder skipped the fallbacks
             # entirely, taking every out-of-zone helicopter off the map with it.
             try:
-                await _poll_feeder(client, state)
+                await _poll_feeder(client, state, cfg)
                 state.last_poll_ok = True
                 state.last_error = None
             except Exception as exc:
                 state.last_poll_ok = False
-                state.last_error = f"{type(exc).__name__}: {exc}"
-                log.warning("Feeder poll failed: %s", state.last_error)
+                # Two different messages on purpose. The log gets the full
+                # exception, URL and all, because that is what makes a feeder
+                # problem diagnosable. `last_error` reaches the browser through
+                # /api/aircraft, so it gets the redacted form — httpx spells the
+                # whole request URL into its messages, and this server binds
+                # 0.0.0.0 by default.
+                log.warning("Feeder poll failed: %s: %s", type(exc).__name__, exc)
+                state.last_error = _client_safe_error(exc, cfg)
             if providers:
                 try:
                     await _poll_fallback(client, state, providers)
@@ -414,4 +587,18 @@ async def poll_loop(state: FeederState) -> None:
             state.prune_trails()
 
             elapsed = time.time() - started
-            await asyncio.sleep(max(0.0, settings.poll_interval - elapsed))
+            state.last_poll_duration = elapsed
+            # A cycle that overruns POLL_INTERVAL means the configured interval is
+            # a fiction: the loop is already running flat out at whatever the
+            # feeder's round-trip happens to be, and the sleep below is zero. Worth
+            # saying once, because the symptom otherwise is just "positions look
+            # older than POLL_INTERVAL suggests" with nothing pointing at why.
+            if elapsed > cfg.poll_interval and not slow_warned:
+                slow_warned = True
+                log.warning(
+                    "A poll cycle took %.1fs but POLL_INTERVAL is %.1fs — the feeder's "
+                    "round-trip is the real interval. Raise POLL_INTERVAL to about %.0fs "
+                    "to stop polling flat out.",
+                    elapsed, cfg.poll_interval, max(1.0, elapsed * 1.5),
+                )
+            await asyncio.sleep(max(0.0, cfg.poll_interval - elapsed))

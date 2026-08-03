@@ -15,6 +15,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -62,6 +63,61 @@ def _as_bool(name: str, default: bool = False) -> bool:
 
 
 _HEX_RE = re.compile(r"^[0-9a-f]{6}$")
+
+
+def redact_url(url: str) -> str:
+    """``url`` with userinfo and query string removed, safe to show anyone.
+
+    Keeps scheme, host and path, because those are what make an error
+    actionable — "which feeder failed" — and drops the parts that carry
+    credentials. Anything unparseable degrades to the scheme only rather than
+    risking passing the original through.
+    """
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<unparseable url>"
+    if not parts.hostname:
+        return "<no host>"
+    host = parts.hostname
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    # ASCII only: this string reaches the logging module, and on Windows a
+    # cp1252 console raises UnicodeEncodeError on a '…' rather than printing it.
+    trailer = "?<redacted>" if parts.query else ""
+    return f"{parts.scheme}://{host}{parts.path}{trailer}"
+
+
+# Config tokens accepted for each fallback source. Spelling matters less than the
+# order, which is the order the polled providers get asked in — and also the
+# precedence FeederState applies when two of them describe the same helicopter.
+FALLBACK_ALIASES = {
+    "adsbiq": "adsbiq",
+    "adsb_iq": "adsbiq",
+    "airplanes.live": "airplanes.live",
+    "airplanes_live": "airplanes.live",
+    "airplaneslive": "airplanes.live",
+}
+
+
+def canonical_fallbacks(tokens: list[str]) -> list[str]:
+    """Canonical fallback names, deduped, in configured order.
+
+    An unrecognized name is dropped with a warning rather than failing startup: a
+    typo in the provider list must not ground a dashboard whose local feeder is
+    working perfectly well.
+    """
+    names: list[str] = []
+    for token in tokens:
+        canonical = FALLBACK_ALIASES.get(token)
+        if canonical is None:
+            log.warning("Ignoring unknown fallback provider %r", token)
+            continue
+        if canonical not in names:
+            names.append(canonical)
+    return names
 
 
 @dataclass(frozen=True)
@@ -189,7 +245,19 @@ def _load_fleet_file() -> list[TrackedHeli] | None:
 
 
 def _load_helis() -> list[TrackedHeli]:
-    return _load_fleet_file() or _parse_helis("HELI_HEXES")
+    """fleet.json when it exists, else the flat HELI_HEXES list.
+
+    The check is ``is None`` — "file absent" — and deliberately not truthiness.
+    A file that parses but yields no aircraft is a real answer: it means someone
+    emptied the roster, and quietly reinstating whatever HELI_HEXES still held
+    would put a fleet back on the map that the operator had just removed.
+    """
+    from_file = _load_fleet_file()
+    if from_file is not None:
+        if not from_file:
+            log.warning("%s contains no aircraft — tracking nothing", FLEET_FILE.name)
+        return from_file
+    return _parse_helis("HELI_HEXES")
 
 
 @dataclass(frozen=True)
@@ -259,6 +327,57 @@ class Settings:
     def fallback_hexes(self) -> list[str]:
         """Hexes usable for an aggregator fallback lookup."""
         return [h.hex for h in self.helis if h.hex]
+
+    @property
+    def feeder_url_safe(self) -> str:
+        """The feeder URL with its secrets stripped, for anything user-facing.
+
+        ``last_error`` reaches the browser through /api/aircraft and /api/health,
+        and httpx spells the *full* request URL into its exception messages — so a
+        single 401 from the feeder would otherwise publish the receiver's private
+        hostname, and any token in the query string with it, to whoever can reach
+        a dashboard that binds 0.0.0.0 by default.
+        """
+        return redact_url(self.feeder_url)
+
+    def problems(self) -> list[str]:
+        """Fatal misconfigurations, worth refusing to start over.
+
+        An unset FEEDER_URL is the one that used to be invisible: httpx accepts
+        the empty string, so the failure arrived as a puzzling exception once per
+        second forever instead of once, at startup, saying which setting is blank.
+        """
+        found: list[str] = []
+        if not self.feeder_url:
+            found.append("FEEDER_URL is not set — there is no feeder to poll.")
+        elif not self.feeder_url.lower().startswith(("http://", "https://")):
+            found.append(f"FEEDER_URL must be an http(s) URL, got {self.feeder_url_safe!r}.")
+        if self.poll_interval <= 0:
+            found.append(f"POLL_INTERVAL must be > 0, got {self.poll_interval}.")
+        if not 1 <= self.listen_port <= 65535:
+            found.append(f"LISTEN_PORT must be 1-65535, got {self.listen_port}.")
+        if not -90 <= self.station_lat <= 90 or not -180 <= self.station_lon <= 180:
+            found.append(f"STATION_LAT/STATION_LON out of range: {self.station_lat}, {self.station_lon}.")
+        return found
+
+    def warnings(self) -> list[str]:
+        """Things worth saying loudly at startup but not worth refusing to start.
+
+        An empty roster in particular: the dashboard comes up looking healthy and
+        simply renders nothing, which is indistinguishable from a fleet that is
+        parked unless something says so.
+        """
+        found: list[str] = []
+        if not self.helis:
+            found.append("No aircraft configured — set up fleet.json or HELI_HEXES.")
+        if no_hex := [h.id for h in self.helis if not h.hex]:
+            found.append(
+                f"No ICAO hex for {', '.join(no_hex)} — these match on callsign only, "
+                "which most feeds do not broadcast. Pin a 'hex' in fleet.json."
+            )
+        if self.fallback_enabled and not canonical_fallbacks(self.fallback_providers):
+            found.append("FALLBACK_ENABLED is on but FALLBACK_PROVIDERS names nothing usable.")
+        return found
 
 
 settings = Settings()

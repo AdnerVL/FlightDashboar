@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 import httpx
 import websockets
 
-from .config import settings
+from .config import Settings, canonical_fallbacks, settings
 
 log = logging.getLogger("fallback")
 
@@ -116,23 +116,37 @@ class FallbackProvider:
         The request counts against the limit whether or not it succeeded, so the
         clock advances before the response is even inspected — a provider that
         errors every time still gets asked only as often as it permits.
+
+        Deferral is measured from real time rather than the ``now`` the poll cycle
+        started with: a request may itself take most of the interval (this
+        provider's timeout is 15 s against a 10 s limit), and dating the next slot
+        from before it means the interval quietly shrinks by however long the last
+        request took — which is exactly when a provider is slow because it is
+        already unhappy with us.
         """
-        self.defer(self.min_interval, now=now)
+        self.defer(self.min_interval, now=time.time())
         resp = await client.get(url, timeout=self.timeout, **kwargs)
         if resp.status_code == 429:
             wait = _retry_after(resp) or self.min_interval * 2
-            self.defer(wait, now=now)
+            self.defer(wait, now=time.time())
             log.warning("%s rate-limited us; backing off %.0fs", self.name, wait)
         resp.raise_for_status()
         return resp
 
 
-class AirplanesLive(FallbackProvider):
-    """airplanes.live — one request for every missing hex at once.
+# Hexes per airplanes.live request. Its hex endpoint takes a comma-separated
+# list, but the list rides in the URL *path*, so an unbounded fleet eventually
+# builds a URL the server rejects — and that failure is all-or-nothing: one
+# over-long request means zero fallback coverage rather than partial. Batching
+# keeps each URL short and makes the failure per-batch instead.
+_AIRPLANES_LIVE_BATCH = 30
 
-    Its hex endpoint takes a comma-separated list, so the whole gap closes in a
-    single call. This is also the only source that can reach aircraft outside the
-    ADSBiq zone radius, which is what it is really here for.
+
+class AirplanesLive(FallbackProvider):
+    """airplanes.live — asked in batches for whatever is still missing.
+
+    This is the only source that can reach aircraft outside the ADSBiq zone
+    radius, which is what it is really here for.
 
     Sustained once-a-second polling gets a 429 with a ~10 s ``Retry-After``, and
     buys nothing: aircraft this provider is asked about are the ones no faster
@@ -141,13 +155,26 @@ class AirplanesLive(FallbackProvider):
 
     name = "airplanes.live"
 
-    def __init__(self, base_url: str, *, min_interval: float = 10.0) -> None:
+    def __init__(self, base_url: str, *, min_interval: float = 10.0, batch_size: int = _AIRPLANES_LIVE_BATCH) -> None:
         super().__init__(min_interval=min_interval, timeout=15.0)
         self.base_url = base_url.rstrip("/")
+        self.batch_size = max(1, batch_size)
 
     async def fetch(self, client: httpx.AsyncClient, missing: list[str], *, now: float) -> Batch:
-        resp = await self._get(client, f"{self.base_url}/{','.join(missing)}", now=now)
-        return _batch(resp.json())
+        aircraft: list[dict[str, Any]] = []
+        clock: float | None = None
+        batches = [missing[i : i + self.batch_size] for i in range(0, len(missing), self.batch_size)]
+        for i, batch in enumerate(batches):
+            try:
+                resp = await self._get(client, f"{self.base_url}/{','.join(batch)}", now=now)
+            except Exception as exc:
+                # One rejected batch must not discard the ones that answered.
+                log.warning("%s batch %d/%d failed: %s", self.name, i + 1, len(batches), exc)
+                continue
+            part = _batch(resp.json())
+            aircraft.extend(part.aircraft)
+            clock = part.now if clock is None else clock
+        return Batch(aircraft, clock)
 
 
 # --- ADSBiq zone stream ------------------------------------------------------
@@ -321,59 +348,44 @@ class AdsbIqZoneStream:
 
 
 # --- Wiring ------------------------------------------------------------------
-
-# Config tokens accepted for each source. Spelling matters less than the order,
-# which is the order the polled providers get asked in.
-_ALIASES = {
-    "adsbiq": "adsbiq",
-    "adsb_iq": "adsbiq",
-    "airplanes.live": "airplanes.live",
-    "airplanes_live": "airplanes.live",
-    "airplaneslive": "airplanes.live",
-}
+#
+# Every builder takes its ``cfg`` rather than reaching for the module-level
+# ``settings``, which is only the default. Nothing here reads global state, so a
+# test can hand in a Settings built for the case it cares about instead of having
+# to set environment variables before the first import.
 
 
-def canonical_providers() -> list[str]:
+def canonical_providers(cfg: Settings = settings) -> list[str]:
     """Configured fallback names, deduped, in configured order.
 
     Also the precedence order the state applies when two fallbacks describe the
     same helicopter, which is why it is spelled once and shared.
     """
-    names: list[str] = []
-    for token in settings.fallback_providers:
-        canonical = _ALIASES.get(token)
-        if canonical is None:
-            log.warning("Ignoring unknown fallback provider %r", token)
-            continue
-        if canonical not in names:
-            names.append(canonical)
-    return names
+    return canonical_fallbacks(cfg.fallback_providers)
 
 
-def build_providers() -> list[FallbackProvider]:
+def build_providers(cfg: Settings = settings) -> list[FallbackProvider]:
     """The polled fallbacks, in the order FALLBACK_PROVIDERS lists them.
 
     ADSBiq is absent by design: it streams (see :func:`build_stream`) instead of
-    waiting for a turn. An unrecognized name is dropped with a warning rather
-    than failing startup — a typo in the provider list must not ground a
-    dashboard whose local feeder is working perfectly well.
+    waiting for a turn.
     """
     providers: list[FallbackProvider] = []
-    for name in canonical_providers():
+    for name in canonical_providers(cfg):
         if name == "airplanes.live":
             providers.append(
-                AirplanesLive(settings.fallback_url, min_interval=settings.fallback_min_interval)
+                AirplanesLive(cfg.fallback_url, min_interval=cfg.fallback_min_interval)
             )
     return providers
 
 
-def build_stream() -> AdsbIqZoneStream | None:
+def build_stream(cfg: Settings = settings) -> AdsbIqZoneStream | None:
     """The ADSBiq zone stream, when it is configured and switched on."""
-    if "adsbiq" not in canonical_providers():
+    if not cfg.fallback_enabled or "adsbiq" not in canonical_providers(cfg):
         return None
     return AdsbIqZoneStream(
-        settings.adsbiq_ws_url,
-        settings.station_lat,
-        settings.station_lon,
-        token=settings.adsbiq_token,
+        cfg.adsbiq_ws_url,
+        cfg.station_lat,
+        cfg.station_lon,
+        token=cfg.adsbiq_token,
     )
