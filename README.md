@@ -216,6 +216,19 @@ looking at the same dashboard.
     a ~10 s `Retry-After` — which the provider honors on its own — and buys
     nothing, since the aircraft it is asked about are exactly the ones no faster
     source can see at all.
+- **"feeder down" means our poll failed, not that the receiver is dead.** The
+  badge is just `poll_ok`, so a healthy feeder that is merely *far away* reads
+  the same as an unplugged one — the reason is in the footer (`⚠ ConnectTimeout`),
+  not the badge. The usual cause is reaching a `ts.net` feeder over public
+  Tailscale **Funnel** instead of from inside the tailnet: the first connect and
+  TLS handshake cost ~11 s there versus ~2 s once the connection is pooled, and
+  milliseconds on the tailnet proper. `FEEDER_CONNECT_TIMEOUT_S` /
+  `FEEDER_READ_TIMEOUT_S` in `app/poller.py` are sized for that cold start and are
+  intentionally independent of `POLL_INTERVAL` — patience belongs to the network
+  path, not to how often the path is walked. Note that a path this slow cannot
+  sustain `POLL_INTERVAL=1.0` anyway: the loop settles at whatever one round trip
+  costs. Putting the dashboard on the tailnet is the real fix; the timeout only
+  stops a slow path from looking like a broken one.
 - **Feed clocks are not in the same unit.** airplanes.live reports `now` in
   **milliseconds**; the ADSBiq stream and readsb's `aircraft.json` report
   seconds, and nothing in the payload says which. `fallback._feed_clock`

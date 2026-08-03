@@ -29,6 +29,20 @@ LOCAL_SOURCE = "local"
 # Drop a cached helicopter entirely if we have not seen a position in this long.
 FORGET_AFTER_S = 900.0
 
+# --- Feeder request timeouts ---
+# How patient one request to the feeder is, deliberately *not* derived from
+# POLL_INTERVAL: patience is a property of the network path, and how often we walk
+# that path says nothing about how long it takes. Deriving one from the other cost
+# us the feeder entirely on a slow path — a `ts.net` URL reached over public
+# Tailscale Funnel rather than from inside the tailnet, where the first connect and
+# TLS handshake run ~11 s against a 5 s budget. That failure then sustained itself:
+# a timeout discards the half-open connection, so the next poll paid the same
+# cold-start cost and failed identically, while the same feeder answers in ~2 s
+# once its connection is pooled. Generous enough to get warm, short enough that a
+# genuinely dead feeder is still reported promptly.
+FEEDER_CONNECT_TIMEOUT_S = 20.0
+FEEDER_READ_TIMEOUT_S = 20.0
+
 # --- Breadcrumb trail retention ---
 # Keep up to this much history in an active trail.
 TRAIL_MAX_AGE_S = 24 * 3600
@@ -365,7 +379,7 @@ async def stream_fallback(state: FeederState, stream: AdsbIqZoneStream) -> None:
 
 async def poll_loop(state: FeederState) -> None:
     """Run forever: poll the feeder (and fallbacks) every POLL_INTERVAL seconds."""
-    timeout = httpx.Timeout(max(5.0, settings.poll_interval * 4))
+    timeout = httpx.Timeout(FEEDER_READ_TIMEOUT_S, connect=FEEDER_CONNECT_TIMEOUT_S)
     providers = build_providers() if settings.fallback_enabled else []
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         log.info("Polling %s every %.1fs for %d helis", settings.feeder_url, settings.poll_interval, len(state.helis))
