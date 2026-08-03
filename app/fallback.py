@@ -46,11 +46,35 @@ def _as_float(value: Any) -> float | None:
         return None
 
 
+# Epoch seconds are ~1.8e9 and epoch milliseconds ~1.8e12. Nothing between them
+# is a plausible seconds value — 1e11 seconds is the year 5138 — so magnitude is
+# a safe way to tell the two apart.
+_MS_CLOCK_THRESHOLD = 1e11
+
+
+def _feed_clock(value: Any) -> float | None:
+    """A feed's ``now`` as epoch **seconds**, whatever unit it arrived in.
+
+    airplanes.live reports ``now`` in milliseconds; the ADSBiq zone stream and
+    readsb's own aircraft.json report seconds. Nothing in the payload announces
+    which, so the unit is inferred from magnitude — and it has to be inferred
+    somewhere, because ``position_time`` is computed off this clock. A
+    millisecond value read as seconds puts the fix tens of thousands of years in
+    the future, where it never ages: the aircraft reads permanently "live", no
+    fallback is ever asked for it again, and a single such point wedges the
+    breadcrumb trail for good (see ``FeederState._record_trail``).
+    """
+    now = _as_float(value)
+    if now is None:
+        return None
+    return now / 1000.0 if abs(now) > _MS_CLOCK_THRESHOLD else now
+
+
 def _batch(data: Any) -> Batch:
     if not isinstance(data, dict):
         return Batch([], None)
     entries = data.get(_AIRCRAFT_KEY)
-    return Batch(entries if isinstance(entries, list) else [], _as_float(data.get("now")))
+    return Batch(entries if isinstance(entries, list) else [], _feed_clock(data.get("now")))
 
 
 def _retry_after(resp: httpx.Response) -> float | None:
@@ -250,7 +274,7 @@ class AdsbIqZoneStream:
         self._note_seq(msg)
         records = self._apply(msg, is_tracked)
         if records:
-            on_aircraft(records, _as_float(msg.get("now")) or time.time())
+            on_aircraft(records, _feed_clock(msg.get("now")) or time.time())
 
     async def run(
         self,

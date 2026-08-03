@@ -66,6 +66,13 @@ def normalize(ac: dict[str, Any], *, source: str, feed_now: float) -> dict[str, 
     lat = _num(ac.get("lat"))
     lon = _num(ac.get("lon"))
 
+    # A position cannot have been observed in the future, so our own clock is the
+    # ceiling. Without it a feed running ahead of us — or reporting its clock in
+    # the wrong unit — hands out a position_time that never ages: `snapshot` calls
+    # the aircraft permanently "live", `_missing_hexes` stops asking a fallback
+    # about it, and `_record_trail` gets a point no later one can follow.
+    position_time = (feed_now - seen_pos) if (seen_pos is not None) else feed_now
+
     return {
         "hex": str(ac.get("hex", "")).lower(),
         "callsign": (ac.get("flight") or "").strip() or None,
@@ -85,7 +92,7 @@ def normalize(ac: dict[str, Any], *, source: str, feed_now: float) -> dict[str, 
         "seen_pos": seen_pos,
         "source": source,
         # Absolute unix time this position was valid, so the client can age it.
-        "position_time": (feed_now - seen_pos) if (seen_pos is not None) else feed_now,
+        "position_time": min(position_time, time.time()),
     }
 
 
@@ -231,7 +238,10 @@ class FeederState:
 
     def _record_trail(self, heli_id: str, ac: dict[str, Any]) -> None:
         lat, lon = ac.get("lat"), ac.get("lon")
-        t = ac.get("position_time") or time.time()
+        if lat is None or lon is None:
+            return
+        now = time.time()
+        t = ac.get("position_time") or now
         prev = self.last_contact.get(heli_id)
         # A long gap since the last contact means a new flight: start a fresh trail.
         if prev is not None and (t - prev) > TRAIL_GAP_RESET_S:
@@ -239,6 +249,18 @@ class FeederState:
         self.last_contact[heli_id] = t
 
         trail = self.trails.setdefault(heli_id, [])
+        # A breadcrumb stamped in the future wedges a trail permanently, and does
+        # it silently: every real point that follows is "older" than it, so
+        # nothing is appended, and it sits above the 24h cutoff, so nothing ages
+        # out either — leaving one stranded point that the client draws as a
+        # straight line to the live marker. `normalize` clamps position_time to
+        # our clock, so this is a backstop for a point already in the trail;
+        # nothing legitimate is ever ahead of now.
+        if trail and trail[-1][2] > now:
+            stale = sum(1 for p in trail if p[2] > now)
+            log.warning("Dropping %d future-stamped trail point(s) for %s", stale, heli_id)
+            trail[:] = [p for p in trail if p[2] <= now]
+
         last = trail[-1] if trail else None
         # Sample at most every TRAIL_MIN_INTERVAL_S, and skip unchanged positions.
         if last is None or (t - last[2] >= TRAIL_MIN_INTERVAL_S and (lat != last[0] or lon != last[1])):
@@ -354,19 +376,28 @@ async def poll_loop(state: FeederState) -> None:
             )
         while True:
             started = time.time()
+            # The receiver's turn and the fallbacks' are separate, because an
+            # aggregator's job is to cover what the receiver cannot reach — and
+            # that includes the case where it cannot reach anything at all.
+            # Sharing one try meant an unreachable feeder skipped the fallbacks
+            # entirely, taking every out-of-zone helicopter off the map with it.
             try:
                 await _poll_feeder(client, state)
-                if providers:
-                    await _poll_fallback(client, state, providers)
                 state.last_poll_ok = True
                 state.last_error = None
             except Exception as exc:
                 state.last_poll_ok = False
                 state.last_error = f"{type(exc).__name__}: {exc}"
                 log.warning("Feeder poll failed: %s", state.last_error)
-            finally:
-                state.last_poll_time = time.time()
-                state.prune_trails()
+            if providers:
+                try:
+                    await _poll_fallback(client, state, providers)
+                except Exception as exc:
+                    # Per-provider failures are already handled inside; this only
+                    # catches the bookkeeping around them.
+                    log.warning("Fallback poll failed: %s: %s", type(exc).__name__, exc)
+            state.last_poll_time = time.time()
+            state.prune_trails()
 
             elapsed = time.time() - started
             await asyncio.sleep(max(0.0, settings.poll_interval - elapsed))

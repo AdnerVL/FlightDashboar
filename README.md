@@ -216,6 +216,19 @@ looking at the same dashboard.
     a ~10 s `Retry-After` — which the provider honors on its own — and buys
     nothing, since the aircraft it is asked about are exactly the ones no faster
     source can see at all.
+- **Feed clocks are not in the same unit.** airplanes.live reports `now` in
+  **milliseconds**; the ADSBiq stream and readsb's `aircraft.json` report
+  seconds, and nothing in the payload says which. `fallback._feed_clock`
+  infers it from magnitude, because `position_time` is computed off that clock:
+  read as seconds, a millisecond value puts the fix ~56,000 years in the future,
+  where it never ages. That aircraft then reads permanently "live", no fallback
+  is ever asked for it again, and — since every later point looks *older* than
+  it while sitting above the 24 h cutoff — one such breadcrumb wedges a trail
+  for good, leaving a single stranded point drawn straight to the live marker.
+  `normalize` therefore also clamps `position_time` to our own clock, and
+  `_record_trail` drops any point stamped ahead of it: a position cannot have
+  been observed in the future, so nothing legitimate is lost, and no new
+  aggregator can reintroduce the same silent failure.
 - **Which source wins** (`FeederState._accepts`): sources are ranked — the
   receiver first, then the fallbacks in the order `FALLBACK_PROVIDERS` lists them
   — and **staleness, not raw recency, is the tiebreak**. A lower-ranked source
