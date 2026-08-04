@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -54,10 +55,63 @@ FEEDER_READ_TIMEOUT_S = 20.0
 TRAIL_MAX_AGE_S = 24 * 3600
 # A contact gap longer than this wipes the trail; a fresh one starts on return.
 TRAIL_GAP_RESET_S = 30 * 60
-# Minimum spacing between recorded breadcrumbs (keeps 24h of trail bounded).
-TRAIL_MIN_INTERVAL_S = 10.0
-# Hard cap on points per trail (~24h at the min interval), protects the browser.
+
+# --- Breadcrumb trail sampling ---
+# Breadcrumbs are sampled adaptively, because a fixed cadence is what made every
+# turn draw as a square corner. At 120 kt a helicopter covers ~600 m in 10 s while
+# a standard-rate turn sweeps 30°, so a 10 s sample rate threw away the entire arc
+# and left one straight chord in its place — and it did that while *over*-sampling
+# a straight leg, where the intermediate points carry no shape at all.
+#
+# So the point budget follows the shape of the flight instead of the clock: a turn
+# is recorded at close to the feed's own resolution, and a straight leg costs about
+# what it did before. The rules are read together in `_record_trail`.
+#
+# Floor. Nothing is recorded faster than this, so a 1 Hz feeder (or several feeds
+# taking turns on one helicopter) cannot flood a trail with sub-second points.
+TRAIL_MIN_INTERVAL_S = 2.0
+# Heartbeat. Record eventually even when barely moving, so a hovering or taxiing
+# helicopter's trail keeps a current tip instead of ending minutes behind it.
+TRAIL_MAX_INTERVAL_S = 30.0
+# Routine spacing along a straight leg — the only rule that fires in cruise.
+TRAIL_STRAIGHT_MOVE_M = 500.0
+# Heading change that earns an extra point mid-turn. 5° keeps a standard-rate turn
+# (3°/s) sampled about every 2 s, which is the floor above: the arc is captured as
+# finely as the feed can describe it.
+TRAIL_TURN_DEG = 5.0
+# ...but only once the aircraft has moved further than a hover's worth of GPS
+# jitter, or a helicopter sitting on scene would record its own noise as a turn.
+TRAIL_TURN_MOVE_M = 20.0
+# Hard cap on points per trail, protecting the browser. Reached sooner than the 24h
+# retention only by sustained maneuvering, which is the history worth keeping.
 TRAIL_MAX_POINTS = 9000
+
+
+# Mean Earth radius (IUGG), metres.
+_EARTH_R_M = 6_371_008.8
+
+
+def _distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle metres between two positions (haversine)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * _EARTH_R_M * math.asin(min(1.0, math.sqrt(h)))
+
+
+def _bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Initial great-circle bearing from point 1 to point 2, in degrees."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return math.degrees(math.atan2(y, x)) % 360.0
+
+
+def _heading_delta_deg(a: float, b: float) -> float:
+    """Smallest absolute angle between two headings, 0-180 degrees."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
 
 
 def _num(value: Any) -> float | None:
@@ -146,6 +200,11 @@ class FeederState:
         # syncs trails incrementally, so it needs to know the difference between
         # "here are more points" and "forget what you had, this is a new flight".
         self.trail_epoch: dict[str, int] = {}
+        # Reported heading at each trail's newest point, which is what the turn rule
+        # in `_record_trail` measures against. Kept beside the trail rather than as a
+        # fourth column in it so the points stay the [lat, lon, t] triples the wire
+        # format and the client both expect. None means the feed gave no track.
+        self.trail_track: dict[str, float | None] = {}
         self.last_contact: dict[str, float] = {}        # heli id -> time of last fresh position
         self.last_poll_ok: bool = False
         self.last_poll_time: float | None = None
@@ -292,6 +351,37 @@ class FeederState:
         """Mark this trail's history as discontinuous with what a client holds."""
         self.trail_epoch[heli_id] = self.trail_epoch.get(heli_id, 0) + 1
 
+    def _turned(
+        self,
+        heli_id: str,
+        trail: list[list[float]],
+        lat: float,
+        lon: float,
+        track: float | None,
+    ) -> float:
+        """Degrees the aircraft has turned since the trail's newest point.
+
+        The reported track is preferred: it is the aircraft's own heading straight
+        off ADS-B, so it registers a turn from the moment it begins and carries no
+        positional noise. Only when a feed omits it do we read the turn off the
+        trail's own geometry — the bearing we are travelling now against the bearing
+        of the last recorded segment — and that fallback needs a segment long enough
+        for its bearing to mean something, since over 20 m of hover jitter a bearing
+        is nothing but noise and would report a turn on every poll.
+        """
+        last_track = self.trail_track.get(heli_id)
+        if last_track is not None and track is not None:
+            return _heading_delta_deg(track, last_track)
+        if len(trail) < 2:
+            return 0.0  # no previous segment to compare against yet
+        prev, last = trail[-2], trail[-1]
+        if _distance_m(prev[0], prev[1], last[0], last[1]) < TRAIL_TURN_MOVE_M:
+            return 0.0
+        return _heading_delta_deg(
+            _bearing_deg(last[0], last[1], lat, lon),
+            _bearing_deg(prev[0], prev[1], last[0], last[1]),
+        )
+
     def _record_trail(self, heli_id: str, ac: dict[str, Any]) -> None:
         lat, lon = ac.get("lat"), ac.get("lon")
         if lat is None or lon is None:
@@ -305,6 +395,7 @@ class FeederState:
         # A long gap since the last contact means a new flight: start a fresh trail.
         if prev is not None and (t - prev) > TRAIL_GAP_RESET_S:
             self.trails.pop(heli_id, None)
+            self.trail_track.pop(heli_id, None)
             self._bump_epoch(heli_id)
         self.last_contact[heli_id] = t
 
@@ -320,14 +411,43 @@ class FeederState:
             stale = sum(1 for p in trail if p[2] > now)
             log.warning("Dropping %d future-stamped trail point(s) for %s", stale, heli_id)
             trail[:] = [p for p in trail if p[2] <= now]
+            # The heading we were measuring turns against may have belonged to one of
+            # the points just dropped. Forget it and let `_turned` fall back to the
+            # trail's geometry until a new point re-establishes it.
+            self.trail_track.pop(heli_id, None)
             # Points a client may already hold have just ceased to exist, and an
             # incremental sync can only add. Force it to re-fetch this trail.
             self._bump_epoch(heli_id)
 
         last = trail[-1] if trail else None
-        # Sample at most every TRAIL_MIN_INTERVAL_S, and skip unchanged positions.
-        if last is None or (t - last[2] >= TRAIL_MIN_INTERVAL_S and (lat != last[0] or lon != last[1])):
+        if last is None:
             trail.append([lat, lon, t])
+            self.trail_track[heli_id] = ac.get("track")
+        else:
+            # `dt >= TRAIL_MIN_INTERVAL_S` is also what rejects a point no newer than
+            # the one already recorded: source handover can step a position slightly
+            # backwards (see `_accepts`), and a trail must not double back.
+            dt = t - last[2]
+            moved = _distance_m(last[0], last[1], lat, lon)
+            # Already a float or None: every path into `ingest` runs `normalize`.
+            track = ac.get("track")
+            # Spend points where the path bends, not where the clock ticks:
+            #   * past TRAIL_TURN_DEG of turn, record now — this is the arc that a
+            #     fixed cadence used to flatten into a corner;
+            #   * otherwise a straight leg still gets a point every
+            #     TRAIL_STRAIGHT_MOVE_M, which is roughly the old 10 s cadence;
+            #   * and TRAIL_MAX_INTERVAL_S keeps a hover or a taxi progressing.
+            # `moved > 0` drops a repeated identical position, which every rule below
+            # would otherwise happily record once its own threshold came due.
+            if dt >= TRAIL_MIN_INTERVAL_S and moved > 0:
+                turned = self._turned(heli_id, trail, lat, lon, track)
+                if (
+                    (turned >= TRAIL_TURN_DEG and moved >= TRAIL_TURN_MOVE_M)
+                    or moved >= TRAIL_STRAIGHT_MOVE_M
+                    or dt >= TRAIL_MAX_INTERVAL_S
+                ):
+                    trail.append([lat, lon, t])
+                    self.trail_track[heli_id] = track
         # Drop points older than 24h and cap the total length.
         cutoff = t - TRAIL_MAX_AGE_S
         while trail and trail[0][2] < cutoff:
@@ -346,6 +466,7 @@ class FeederState:
             lc = self.last_contact.get(hid)
             if lc is None or (now - lc) > TRAIL_GAP_RESET_S:
                 del self.trails[hid]
+                self.trail_track.pop(hid, None)
                 self._bump_epoch(hid)
 
     def trails_snapshot(self, cursors: dict[str, tuple[int, float]] | None = None) -> dict[str, Any]:

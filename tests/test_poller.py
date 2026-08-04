@@ -1,20 +1,25 @@
 """Source arbitration, staleness, trails, and the incremental trail sync."""
 from __future__ import annotations
 
+import math
 import time
 
 import httpx
 import pytest
 
-from app.config import Settings
+from app.config import Settings, TrackedHeli
 from app.poller import (
     FORGET_AFTER_S,
     ROSTER_SUSPECT_AFTER_S,
     STALE_AFTER_S,
     TRAIL_GAP_RESET_S,
+    TRAIL_MAX_INTERVAL_S,
     TRAIL_MIN_INTERVAL_S,
+    TRAIL_STRAIGHT_MOVE_M,
+    TRAIL_TURN_MOVE_M,
     FeederState,
     _client_safe_error,
+    _distance_m,
     _missing_hexes,
     normalize,
 )
@@ -221,6 +226,129 @@ def test_trail_grows_when_points_are_spaced_out(state: FeederState) -> None:
         state.ingest([norm(source="local", lat=28.0 + i * 0.01,
                            feed_now=now + i * (TRAIL_MIN_INTERVAL_S + 1))])
     assert len(state.trails["N213LC"]) == 4
+
+
+# --- adaptive trail sampling -------------------------------------------------
+# The rules under test are the reason turns no longer draw as square corners: a
+# fixed cadence sampled a straight leg it did not need and an arc it could not
+# describe. See the TRAIL_* constants in app/poller.py.
+
+M_PER_DEG = 111_320.0
+
+
+def fly(state: FeederState, secs: int, *, turn: float = 0.0, speed_kt: float = 100.0,
+        track: float = 0.0, with_track: bool = True) -> None:
+    """Ingest a 1 Hz flight, turning `turn` degrees per second.
+
+    Dead-reckoned rather than replayed from a fixture so each test states the
+    maneuver it cares about: `turn=3` is a standard-rate turn, `turn=0` is cruise.
+    """
+    lat, lon = 28.0, -81.0
+    t0 = time.time() - 3600
+    v = speed_kt * 0.514444  # knots -> m/s
+    for i in range(secs):
+        track = (track + turn) % 360.0
+        lat += v * math.cos(math.radians(track)) / M_PER_DEG
+        lon += v * math.sin(math.radians(track)) / (M_PER_DEG * math.cos(math.radians(lat)))
+        over: dict = {"lat": lat, "lon": lon}
+        if with_track:
+            over["track"] = track
+        state.ingest([norm(source="local", feed_now=t0 + i + 1, **over)])
+
+
+def spacing_m(trail: list[list[float]]) -> list[float]:
+    return [_distance_m(a[0], a[1], b[0], b[1]) for a, b in zip(trail, trail[1:])]
+
+
+def test_a_turn_is_sampled_far_more_finely_than_a_straight_leg(
+    helis: list[TrackedHeli],
+) -> None:
+    """The whole point: same duration, same speed, but the arc gets the points.
+
+    A fixed cadence gave both legs the same treatment, which is what collapsed
+    every turn into one straight chord between two distant samples.
+    """
+    cruise, turning = FeederState(helis), FeederState(helis)
+    fly(cruise, 60, turn=0.0)
+    fly(turning, 60, turn=3.0)  # standard rate
+    assert len(turning.trails["N213LC"]) > 4 * len(cruise.trails["N213LC"])
+    # And the arc is described in short hops, not 500 m chords.
+    assert max(spacing_m(turning.trails["N213LC"])) < TRAIL_STRAIGHT_MOVE_M / 2
+
+
+def test_a_standard_rate_turn_is_sampled_at_the_floor(helis: list[TrackedHeli]) -> None:
+    """3 deg/s crosses TRAIL_TURN_DEG every ~1.7 s, so the floor is what paces it.
+
+    This is the intended ceiling on fidelity: through a turn the trail carries
+    everything the feed can tell us, and TRAIL_MIN_INTERVAL_S is the only limit.
+    """
+    st = FeederState(helis)
+    fly(st, 60, turn=3.0)
+    gaps = [b[2] - a[2] for a, b in zip(st.trails["N213LC"], st.trails["N213LC"][1:])]
+    assert all(g >= TRAIL_MIN_INTERVAL_S for g in gaps)
+    assert max(gaps) <= TRAIL_MIN_INTERVAL_S + 1.0
+
+
+def test_a_straight_leg_is_not_oversampled(helis: list[TrackedHeli]) -> None:
+    """Cruise must stay about as cheap as the old 10 s cadence was."""
+    st = FeederState(helis)
+    fly(st, 300, turn=0.0)  # 5 minutes at 100 kt is ~15.4 km
+    gaps = spacing_m(st.trails["N213LC"])
+    assert all(g >= TRAIL_STRAIGHT_MOVE_M * 0.9 for g in gaps)
+    assert len(st.trails["N213LC"]) < 35
+
+
+def test_hover_jitter_is_not_mistaken_for_a_turn(helis: list[TrackedHeli]) -> None:
+    """A helicopter holding over a scene swings its nose through every heading.
+
+    Track alone would call that a turn on every poll and bury the trail in noise,
+    so TRAIL_TURN_MOVE_M requires real displacement before a turn counts. Only the
+    TRAIL_MAX_INTERVAL_S heartbeat should fire here.
+    """
+    st = FeederState(helis)
+    t0 = time.time() - 3600
+    for i in range(300):  # 5 minutes of 1 Hz jitter inside a small box
+        st.ingest([norm(source="local", feed_now=t0 + i + 1,
+                        lat=28.0 + (i % 3) * 0.00004, lon=-81.0 + (i % 2) * 0.00004,
+                        track=(i * 37) % 360)])
+    # The premise: the jitter really is below the displacement a turn requires. Without
+    # this the test would quietly pass for the wrong reason if the box ever outgrew it.
+    assert _distance_m(28.0, -81.0, 28.0 + 2 * 0.00004, -81.0 + 0.00004) < TRAIL_TURN_MOVE_M
+    assert len(st.trails["N213LC"]) <= 300 / TRAIL_MAX_INTERVAL_S + 2
+
+
+def test_the_heartbeat_keeps_a_slow_trail_current(helis: list[TrackedHeli]) -> None:
+    """Below every distance threshold, a trail must still reach the present.
+
+    Otherwise a helicopter creeping along leaves its history ending minutes behind
+    the marker, which reads as a broken trail rather than a slow one.
+    """
+    st = FeederState(helis)
+    fly(st, 240, turn=0.0, speed_kt=5.0)  # ~2.6 m/s: never 500 m, never turning
+    trail = st.trails["N213LC"]
+    assert len(trail) > 1
+    assert max(b[2] - a[2] for a, b in zip(trail, trail[1:])) <= TRAIL_MAX_INTERVAL_S + 1.0
+
+
+def test_turns_are_still_detected_when_the_feed_omits_track(
+    helis: list[TrackedHeli],
+) -> None:
+    """Not every fallback carries a heading, so `_turned` falls back to geometry."""
+    blind, cruise = FeederState(helis), FeederState(helis)
+    fly(blind, 90, turn=3.0, with_track=False)
+    fly(cruise, 90, turn=0.0, with_track=False)
+    assert len(blind.trails["N213LC"]) > 2 * len(cruise.trails["N213LC"])
+
+
+def test_a_reset_trail_forgets_the_heading_it_was_measuring_against(
+    state: FeederState,
+) -> None:
+    """A stale heading would measure the new flight's first turn from the old one."""
+    fly(state, 30, turn=3.0)
+    assert state.trail_track.get("N213LC") is not None
+    state.prune_trails(now=time.time() + TRAIL_GAP_RESET_S * 2)
+    assert "N213LC" not in state.trails
+    assert "N213LC" not in state.trail_track
 
 
 def test_a_long_gap_starts_a_new_trail_and_bumps_the_epoch(state: FeederState) -> None:

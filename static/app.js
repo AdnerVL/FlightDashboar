@@ -234,6 +234,92 @@
     </div>`;
   }
 
+  // ---- Trail geometry -----------------------------------------------------
+  // Breadcrumbs are discrete samples, and a polyline straight through them draws a
+  // flight as a chain of chords — the other half of why turns read as square
+  // corners (the first half is how coarsely they were sampled; see TRAIL_TURN_DEG
+  // in poller.py). So interpolate a spline through the samples and draw that.
+  //
+  // Centripetal Catmull-Rom, not uniform: uniform parameterisation overshoots and
+  // loops when consecutive samples are unevenly spaced, and uneven spacing is
+  // precisely what adaptive sampling produces — ~100 m apart through a turn, ~500 m
+  // apart in cruise. Overshoot is worse than a corner, because a corner merely
+  // understates the curve while an overshoot draws the helicopter somewhere it
+  // demonstrably never was.
+  const SPLINE_ALPHA = 0.5;      // 0.5 = centripetal (0 would be uniform)
+  const SPLINE_MAX_STEPS = 10;   // subdivisions granted to the sharpest corner
+  const SPLINE_MIN_TURN_DEG = 2; // below this the samples are straight; spend nothing
+  // Past this many samples, draw the raw polyline. Only hours of continuous flight
+  // reach it, such a trail is framed zoomed far enough out that the curve is
+  // sub-pixel regardless, and this runs on every poll.
+  const SPLINE_MAX_INPUT = 4000;
+
+  const DEG = Math.PI / 180;
+
+  // Turn angle at b for the path a -> b -> c, in degrees (0 = dead straight).
+  function turnAt(a, b, c) {
+    const ux = b.x - a.x, uy = b.y - a.y;
+    const vx = c.x - b.x, vy = c.y - b.y;
+    const mu = Math.hypot(ux, uy), mv = Math.hypot(vx, vy);
+    if (mu === 0 || mv === 0) return 0;
+    const cos = Math.min(1, Math.max(-1, (ux * vx + uy * vy) / (mu * mv)));
+    return Math.acos(cos) / DEG;
+  }
+
+  // One Catmull-Rom span, p1 -> p2, evaluated at t in [0, 1]. p0 and p3 are the
+  // neighbouring samples that set the tangents; the knot spacing they are scaled by
+  // is what makes this non-uniform (and so overshoot-free) rather than plain
+  // Catmull-Rom. t = 0 returns p1 and t = 1 returns p2 exactly, so the curve passes
+  // through every sample the aircraft actually reported.
+  function catmullRom(p0, p1, p2, p3, t) {
+    // Coincident samples collapse a knot span to zero and divide by it. The nudge
+    // keeps the arithmetic finite; the numerators are exactly 0 in that case, so it
+    // degenerates to a flat tangent rather than a spike.
+    const knot = (a, b) => Math.max(1e-9, Math.hypot(b.x - a.x, b.y - a.y) ** SPLINE_ALPHA);
+    const t1 = knot(p0, p1), t2 = knot(p1, p2), t3 = knot(p2, p3);
+    const tangent = (a, b, c, ta, tc) => ({
+      x: ((b.x - a.x) / ta - (c.x - a.x) / (ta + tc) + (c.x - b.x) / tc) * t2,
+      y: ((b.y - a.y) / ta - (c.y - a.y) / (ta + tc) + (c.y - b.y) / tc) * t2,
+    });
+    const m1 = tangent(p0, p1, p2, t1, t2);
+    const m2 = tangent(p1, p2, p3, t2, t3);
+    // Cubic Hermite basis.
+    const tt = t * t, ttt = tt * t;
+    const h1 = 2 * ttt - 3 * tt + 1, h2 = -2 * ttt + 3 * tt;
+    const h3 = ttt - 2 * tt + t, h4 = ttt - tt;
+    return {
+      x: h1 * p1.x + h2 * p2.x + h3 * m1.x + h4 * m2.x,
+      y: h1 * p1.y + h2 * p2.y + h3 * m1.y + h4 * m2.y,
+    };
+  }
+
+  // [[lat, lon], ...] -> the same path with curves through the turns.
+  function smoothTrail(pts) {
+    if (pts.length < 3 || pts.length > SPLINE_MAX_INPUT) return pts;
+    // Interpolate in a locally flattened frame, not in raw degrees: a degree of
+    // longitude is only cos(lat) as wide as a degree of latitude, so splining
+    // lat/lon directly would stretch every curve east-west by that factor and bend
+    // the path away from where the aircraft flew.
+    const k = Math.cos(pts[pts.length >> 1][0] * DEG) || 1;
+    const P = pts.map((p) => ({ x: p[1] * k, y: p[0] }));
+    const out = [pts[0]];
+    for (let i = 0; i < P.length - 1; i++) {
+      const p0 = P[i - 1] || P[i], p1 = P[i], p2 = P[i + 1], p3 = P[i + 2] || P[i + 1];
+      // Subdivide in proportion to how hard the path bends here. A straight run is
+      // already drawn correctly by its own chord, so it gets a single step and costs
+      // nothing — the budget goes to the corners that were the complaint.
+      const bend = Math.max(turnAt(p0, p1, p2), turnAt(p1, p2, p3));
+      const steps = bend < SPLINE_MIN_TURN_DEG
+        ? 1
+        : Math.min(SPLINE_MAX_STEPS, 2 + Math.round(bend / 6));
+      for (let s = 1; s <= steps; s++) {
+        const q = catmullRom(p0, p1, p2, p3, s / steps);
+        out.push([q.y, q.x / k]);
+      }
+    }
+    return out;
+  }
+
   // Draw the server-kept breadcrumb history for each selected heli, extended to
   // its current position when live. Trails are cleared server-side after 30 min
   // offline, so they disappear here once the server stops returning them.
@@ -243,23 +329,32 @@
       if (!selected.has(key)) continue;
       const live = liveById[key];
       const pts = trailData[key].map((p) => [p[0], p[1]]);
-      if (live) pts.push(live.pos);
+      // The live marker extends the history to where the heli is right now. Skip it
+      // when it repeats the newest breadcrumb: a zero-length final segment carries
+      // no shape and only gives the spline a collapsed knot span to work around.
+      const tip = pts[pts.length - 1];
+      if (live && (!tip || live.pos[0] !== tip[0] || live.pos[1] !== tip[1])) pts.push(live.pos);
       if (pts.length < 2) continue; // nothing worth drawing yet
       active.add(key);
+      const path = smoothTrail(pts);
       const { color, dashArray } = trailStyle(key);
       let t = trails[key];
       if (!t) {
+        // lineJoin matters as much as the spline does: SVG's default miter join
+        // renders a direction change as a spike off the outside of the corner, so
+        // every vertex the smoothing does not remove would still read as angular.
+        const shape = { lineCap: "round", lineJoin: "round" };
         t = trails[key] = {
           casing: Lx.polyline([], {
-            pane: "trailCasing", color: TRAIL_CASING, weight: 6, lineCap: "round",
+            pane: "trailCasing", color: TRAIL_CASING, weight: 6, ...shape,
           }).addTo(map),
-          line: Lx.polyline([], { pane: "trailLine", weight: 3, lineCap: "round" }).addTo(map),
+          line: Lx.polyline([], { pane: "trailLine", weight: 3, ...shape }).addTo(map),
         };
       }
       // Hue is identity; opacity is liveness. History from a heli that has
       // stopped reporting recedes without changing which heli it belongs to.
-      t.casing.setLatLngs(pts).setStyle({ dashArray, opacity: live ? 0.9 : 0.4 });
-      t.line.setLatLngs(pts).setStyle({ color, dashArray, opacity: live ? 1 : 0.45 });
+      t.casing.setLatLngs(path).setStyle({ dashArray, opacity: live ? 0.9 : 0.4 });
+      t.line.setLatLngs(path).setStyle({ color, dashArray, opacity: live ? 1 : 0.45 });
     }
     for (const key of Object.keys(trails)) {
       if (!active.has(key)) {

@@ -344,12 +344,31 @@ which catches a pinned `hex` that disagrees with the tail number at startup.
   Needs a Chromium browser (Edge/Chrome 116+) in a secure context: **localhost
   or HTTPS**. Reaching the dashboard over plain HTTP from another machine
   disables the button — the API isn't exposed there.
-- **Trail history** is kept in memory by the poller: a point at most every 10 s,
-  holding 24 h (capped at 9000 points per aircraft), and cleared for anything
-  offline longer than 30 minutes. It is **not persisted — restarting the server
-  starts every trail over.** The client syncs it incrementally and prunes its own
-  copy by the server's `max_age` / `max_points`, since it appends rather than
-  refetches — see [API](#api).
+- **Trail history** is kept in memory by the poller, holding 24 h (capped at 9000
+  points per aircraft) and cleared for anything offline longer than 30 minutes. It
+  is **not persisted — restarting the server starts every trail over.** The client
+  syncs it incrementally and prunes its own copy by the server's `max_age` /
+  `max_points`, since it appends rather than refetches — see [API](#api).
+- **Breadcrumbs are sampled by the shape of the flight, not by the clock**, which
+  is what stops turns rendering as square corners. A fixed cadence cannot do both
+  jobs at once: at 120 kt a helicopter covers ~600 m in 10 s while a standard-rate
+  turn sweeps 30°, so a 10 s rule threw away the whole arc and drew one straight
+  chord in its place — while *over*-sampling the straight legs, where the
+  intermediate points carry no shape at all. Instead a turn past `TRAIL_TURN_DEG`
+  (5°) records immediately, a straight leg gets a point every
+  `TRAIL_STRAIGHT_MOVE_M` (500 m, about the old cadence), `TRAIL_MAX_INTERVAL_S`
+  (30 s) keeps a hover progressing, and `TRAIL_MIN_INTERVAL_S` (2 s) floors it all
+  so a 1 Hz feeder cannot flood a trail. Over a simulated flight with a 180° and a
+  90° turn, the worst gap between the real flown path and the line drawn on the map
+  falls from **206 m to 3 m** for 2.3× the points.
+- **The client draws a spline through the breadcrumbs**, not straight segments —
+  the other half of the same problem. It is a *centripetal* Catmull-Rom
+  (`SPLINE_ALPHA`) precisely because the sampling above is uneven by design: plain
+  Catmull-Rom overshoots and loops on unevenly spaced points, and an overshoot is
+  worse than a corner, since it draws the helicopter somewhere it demonstrably
+  never was. The curve interpolates every reported position, subdivides only where
+  the path actually bends (a straight run costs nothing), and falls back to a raw
+  polyline past `SPLINE_MAX_INPUT` points.
 - **The client polls in a self-scheduling chain, not on `setInterval`.** Three
   failure modes share one cause: `setInterval` doesn't wait for the previous
   request, so a server answering slower than the interval accumulates overlapping
