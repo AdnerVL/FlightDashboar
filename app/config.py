@@ -48,6 +48,24 @@ DEFAULT_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 DEFAULT_TILE_ATTRIBUTION = (
     '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
 )
+
+# --- Staleness and retention policy (overridable via .env) -------------------
+# These feed both the Settings object (so operators can tune) and are re-exported
+# from poller for tests/docs that import the names directly.
+STALE_AFTER_S = 30.0
+FORGET_AFTER_S = 900.0
+ROSTER_SUSPECT_AFTER_S = 30 * 60
+
+# Breadcrumb trail retention and adaptive sampling.
+# See poller.py for the rationale (shape-driven sampling to avoid square corners).
+TRAIL_MAX_AGE_S = 24 * 3600
+TRAIL_GAP_RESET_S = 30 * 60
+TRAIL_MIN_INTERVAL_S = 2.0
+TRAIL_MAX_INTERVAL_S = 30.0
+TRAIL_STRAIGHT_MOVE_M = 500.0
+TRAIL_TURN_DEG = 5.0
+TRAIL_TURN_MOVE_M = 20.0
+TRAIL_MAX_POINTS = 9000
 # Hosts whose tiles are donated rather than sold. Warned about at startup, since
 # the dashboard works perfectly well against them right up to the point where the
 # traffic stops being a handful of operators.
@@ -343,6 +361,27 @@ class Settings:
 
     listen_host: str = field(default_factory=lambda: _clean(os.getenv("LISTEN_HOST")) or "0.0.0.0")
     listen_port: int = field(default_factory=lambda: _as_int("LISTEN_PORT", 8000))
+
+    # --- Tunables (override via .env, e.g. TRAIL_MIN_INTERVAL_S=1.0) ----------
+    # These are also defined as module constants below for tests/docs that import
+    # the bare names from app.poller (or app.config). The Settings values win when
+    # a FeederState is constructed with cfg=...
+    stale_after_s: float = field(default_factory=lambda: _as_float("STALE_AFTER_S", 30.0))
+    forget_after_s: float = field(default_factory=lambda: _as_float("FORGET_AFTER_S", 900.0))
+    roster_suspect_after_s: float = field(
+        default_factory=lambda: _as_float("ROSTER_SUSPECT_AFTER_S", 30 * 60)
+    )
+
+    trail_max_age_s: float = field(default_factory=lambda: _as_float("TRAIL_MAX_AGE_S", 24 * 3600))
+    trail_gap_reset_s: float = field(default_factory=lambda: _as_float("TRAIL_GAP_RESET_S", 30 * 60))
+    trail_min_interval_s: float = field(default_factory=lambda: _as_float("TRAIL_MIN_INTERVAL_S", 2.0))
+    trail_max_interval_s: float = field(default_factory=lambda: _as_float("TRAIL_MAX_INTERVAL_S", 30.0))
+    trail_straight_move_m: float = field(
+        default_factory=lambda: _as_float("TRAIL_STRAIGHT_MOVE_M", 500.0)
+    )
+    trail_turn_deg: float = field(default_factory=lambda: _as_float("TRAIL_TURN_DEG", 5.0))
+    trail_turn_move_m: float = field(default_factory=lambda: _as_float("TRAIL_TURN_MOVE_M", 20.0))
+    trail_max_points: int = field(default_factory=lambda: _as_int("TRAIL_MAX_POINTS", 9000))
 
     @property
     def feeder_auth(self) -> tuple[str, str] | None:

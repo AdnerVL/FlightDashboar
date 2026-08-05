@@ -21,8 +21,9 @@ def helis() -> list[TrackedHeli]:
 
 
 @pytest.fixture
-def state(helis: list[TrackedHeli]) -> FeederState:
-    return FeederState(helis, ["adsbiq", "airplanes.live"])
+def state(helis: list[TrackedHeli], cfg: Settings) -> FeederState:
+    # Provide cfg so FeederState uses the tunable values (stale_after_s, TRAIL_* etc.).
+    return FeederState(helis, ["adsbiq", "airplanes.live"], cfg=cfg)
 
 
 @pytest.fixture

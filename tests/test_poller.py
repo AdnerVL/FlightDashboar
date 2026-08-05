@@ -192,8 +192,21 @@ def test_an_empty_feed_is_not_the_rosters_fault(state: FeederState) -> None:
     assert state.feed_status()["roster_suspect"] is False
 
 
-def test_an_empty_roster_is_not_suspect() -> None:
-    empty = FeederState([], [])
+def test_an_empty_roster_is_not_suspect(cfg: Settings) -> None:
+    """Legacy construction without cfg still works (falls back to module defaults).
+
+    The bare FeederState(helis) form must keep working for any external code or
+    older tests that have not been updated yet. We also exercise the preferred
+    explicit-cfg form in the same test for full coverage of the new path.
+    """
+    # Legacy bare construction (no cfg) — must continue to work via _cfg_value fallback.
+    empty_legacy = FeederState([], [])
+    empty_legacy.feed_aircraft_count = 63
+    empty_legacy.started_at = time.time() - (ROSTER_SUSPECT_AFTER_S + 60)
+    assert empty_legacy.feed_status()["roster_suspect"] is False
+
+    # Preferred explicit form.
+    empty = FeederState([], [], cfg=cfg)
     empty.feed_aircraft_count = 63
     empty.started_at = time.time() - (ROSTER_SUSPECT_AFTER_S + 60)
     assert empty.feed_status()["roster_suspect"] is False
@@ -261,14 +274,14 @@ def spacing_m(trail: list[list[float]]) -> list[float]:
 
 
 def test_a_turn_is_sampled_far_more_finely_than_a_straight_leg(
-    helis: list[TrackedHeli],
+    helis: list[TrackedHeli], cfg: Settings
 ) -> None:
     """The whole point: same duration, same speed, but the arc gets the points.
 
     A fixed cadence gave both legs the same treatment, which is what collapsed
     every turn into one straight chord between two distant samples.
     """
-    cruise, turning = FeederState(helis), FeederState(helis)
+    cruise, turning = FeederState(helis, cfg=cfg), FeederState(helis, cfg=cfg)
     fly(cruise, 60, turn=0.0)
     fly(turning, 60, turn=3.0)  # standard rate
     assert len(turning.trails["N213LC"]) > 4 * len(cruise.trails["N213LC"])
@@ -276,36 +289,36 @@ def test_a_turn_is_sampled_far_more_finely_than_a_straight_leg(
     assert max(spacing_m(turning.trails["N213LC"])) < TRAIL_STRAIGHT_MOVE_M / 2
 
 
-def test_a_standard_rate_turn_is_sampled_at_the_floor(helis: list[TrackedHeli]) -> None:
+def test_a_standard_rate_turn_is_sampled_at_the_floor(helis: list[TrackedHeli], cfg: Settings) -> None:
     """3 deg/s crosses TRAIL_TURN_DEG every ~1.7 s, so the floor is what paces it.
 
     This is the intended ceiling on fidelity: through a turn the trail carries
     everything the feed can tell us, and TRAIL_MIN_INTERVAL_S is the only limit.
     """
-    st = FeederState(helis)
+    st = FeederState(helis, cfg=cfg)
     fly(st, 60, turn=3.0)
     gaps = [b[2] - a[2] for a, b in zip(st.trails["N213LC"], st.trails["N213LC"][1:])]
     assert all(g >= TRAIL_MIN_INTERVAL_S for g in gaps)
     assert max(gaps) <= TRAIL_MIN_INTERVAL_S + 1.0
 
 
-def test_a_straight_leg_is_not_oversampled(helis: list[TrackedHeli]) -> None:
+def test_a_straight_leg_is_not_oversampled(helis: list[TrackedHeli], cfg: Settings) -> None:
     """Cruise must stay about as cheap as the old 10 s cadence was."""
-    st = FeederState(helis)
+    st = FeederState(helis, cfg=cfg)
     fly(st, 300, turn=0.0)  # 5 minutes at 100 kt is ~15.4 km
     gaps = spacing_m(st.trails["N213LC"])
     assert all(g >= TRAIL_STRAIGHT_MOVE_M * 0.9 for g in gaps)
     assert len(st.trails["N213LC"]) < 35
 
 
-def test_hover_jitter_is_not_mistaken_for_a_turn(helis: list[TrackedHeli]) -> None:
+def test_hover_jitter_is_not_mistaken_for_a_turn(helis: list[TrackedHeli], cfg: Settings) -> None:
     """A helicopter holding over a scene swings its nose through every heading.
 
     Track alone would call that a turn on every poll and bury the trail in noise,
     so TRAIL_TURN_MOVE_M requires real displacement before a turn counts. Only the
     TRAIL_MAX_INTERVAL_S heartbeat should fire here.
     """
-    st = FeederState(helis)
+    st = FeederState(helis, cfg=cfg)
     t0 = time.time() - 3600
     for i in range(300):  # 5 minutes of 1 Hz jitter inside a small box
         st.ingest([norm(source="local", feed_now=t0 + i + 1,
@@ -317,13 +330,13 @@ def test_hover_jitter_is_not_mistaken_for_a_turn(helis: list[TrackedHeli]) -> No
     assert len(st.trails["N213LC"]) <= 300 / TRAIL_MAX_INTERVAL_S + 2
 
 
-def test_the_heartbeat_keeps_a_slow_trail_current(helis: list[TrackedHeli]) -> None:
+def test_the_heartbeat_keeps_a_slow_trail_current(helis: list[TrackedHeli], cfg: Settings) -> None:
     """Below every distance threshold, a trail must still reach the present.
 
     Otherwise a helicopter creeping along leaves its history ending minutes behind
     the marker, which reads as a broken trail rather than a slow one.
     """
-    st = FeederState(helis)
+    st = FeederState(helis, cfg=cfg)
     fly(st, 240, turn=0.0, speed_kt=5.0)  # ~2.6 m/s: never 500 m, never turning
     trail = st.trails["N213LC"]
     assert len(trail) > 1
@@ -331,10 +344,10 @@ def test_the_heartbeat_keeps_a_slow_trail_current(helis: list[TrackedHeli]) -> N
 
 
 def test_turns_are_still_detected_when_the_feed_omits_track(
-    helis: list[TrackedHeli],
+    helis: list[TrackedHeli], cfg: Settings
 ) -> None:
     """Not every fallback carries a heading, so `_turned` falls back to geometry."""
-    blind, cruise = FeederState(helis), FeederState(helis)
+    blind, cruise = FeederState(helis, cfg=cfg), FeederState(helis, cfg=cfg)
     fly(blind, 90, turn=3.0, with_track=False)
     fly(cruise, 90, turn=0.0, with_track=False)
     assert len(blind.trails["N213LC"]) > 2 * len(cruise.trails["N213LC"])

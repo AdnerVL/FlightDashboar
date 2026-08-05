@@ -19,22 +19,28 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .config import Settings, TrackedHeli, settings
+from .config import (
+    FORGET_AFTER_S,
+    ROSTER_SUSPECT_AFTER_S,
+    STALE_AFTER_S,
+    TRAIL_GAP_RESET_S,
+    TRAIL_MAX_AGE_S,
+    TRAIL_MAX_INTERVAL_S,
+    TRAIL_MAX_POINTS,
+    TRAIL_MIN_INTERVAL_S,
+    TRAIL_STRAIGHT_MOVE_M,
+    TRAIL_TURN_DEG,
+    TRAIL_TURN_MOVE_M,
+    Settings,
+    TrackedHeli,
+    settings,
+)
 from .fallback import AdsbIqZoneStream, FallbackProvider, build_providers, canonical_providers
 
 log = logging.getLogger("poller")
 
-# Consider a position "stale" once it is older than this many seconds.
-STALE_AFTER_S = 30.0
 # Source label for the local receiver, which outranks every fallback.
 LOCAL_SOURCE = "local"
-# Drop a cached helicopter entirely if we have not seen a position in this long.
-FORGET_AFTER_S = 900.0
-# How long the process must have been up before "nothing on the roster has ever
-# matched" is treated as evidence the roster is wrong rather than evidence the
-# fleet is parked. Generous on purpose: a false accusation here sends someone
-# auditing hex codes that were correct all along.
-ROSTER_SUSPECT_AFTER_S = 30 * 60
 
 # --- Feeder request timeouts ---
 # How patient one request to the feeder is, deliberately *not* derived from
@@ -49,43 +55,6 @@ ROSTER_SUSPECT_AFTER_S = 30 * 60
 # genuinely dead feeder is still reported promptly.
 FEEDER_CONNECT_TIMEOUT_S = 20.0
 FEEDER_READ_TIMEOUT_S = 20.0
-
-# --- Breadcrumb trail retention ---
-# Keep up to this much history in an active trail.
-TRAIL_MAX_AGE_S = 24 * 3600
-# A contact gap longer than this wipes the trail; a fresh one starts on return.
-TRAIL_GAP_RESET_S = 30 * 60
-
-# --- Breadcrumb trail sampling ---
-# Breadcrumbs are sampled adaptively, because a fixed cadence is what made every
-# turn draw as a square corner. At 120 kt a helicopter covers ~600 m in 10 s while
-# a standard-rate turn sweeps 30°, so a 10 s sample rate threw away the entire arc
-# and left one straight chord in its place — and it did that while *over*-sampling
-# a straight leg, where the intermediate points carry no shape at all.
-#
-# So the point budget follows the shape of the flight instead of the clock: a turn
-# is recorded at close to the feed's own resolution, and a straight leg costs about
-# what it did before. The rules are read together in `_record_trail`.
-#
-# Floor. Nothing is recorded faster than this, so a 1 Hz feeder (or several feeds
-# taking turns on one helicopter) cannot flood a trail with sub-second points.
-TRAIL_MIN_INTERVAL_S = 2.0
-# Heartbeat. Record eventually even when barely moving, so a hovering or taxiing
-# helicopter's trail keeps a current tip instead of ending minutes behind it.
-TRAIL_MAX_INTERVAL_S = 30.0
-# Routine spacing along a straight leg — the only rule that fires in cruise.
-TRAIL_STRAIGHT_MOVE_M = 500.0
-# Heading change that earns an extra point mid-turn. 5° keeps a standard-rate turn
-# (3°/s) sampled about every 2 s, which is the floor above: the arc is captured as
-# finely as the feed can describe it.
-TRAIL_TURN_DEG = 5.0
-# ...but only once the aircraft has moved further than a hover's worth of GPS
-# jitter, or a helicopter sitting on scene would record its own noise as a turn.
-TRAIL_TURN_MOVE_M = 20.0
-# Hard cap on points per trail, protecting the browser. Reached sooner than the 24h
-# retention only by sustained maneuvering, which is the history worth keeping.
-TRAIL_MAX_POINTS = 9000
-
 
 # Mean Earth radius (IUGG), metres.
 _EARTH_R_M = 6_371_008.8
@@ -184,8 +153,16 @@ class FeederState:
     hex), so out-of-range helis still appear and display order is preserved.
     """
 
-    def __init__(self, helis: list[TrackedHeli], provider_order: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        helis: list[TrackedHeli],
+        provider_order: list[str] | None = None,
+        *,
+        cfg: Settings | None = None,
+    ) -> None:
         self.helis = helis
+        # May be None for legacy test constructions; methods fall back to module defaults.
+        self._cfg = cfg
         # Lookups from feed identifiers back to a tracked heli id.
         self._by_hex = {h.hex: h.id for h in helis if h.hex}
         self._by_callsign = {cs: h.id for h in helis for cs in h.callsigns}
@@ -228,6 +205,16 @@ class FeederState:
         # every restart is one nobody reads by the time it is right.
         self.started_at: float = time.time()
 
+    def _cfg_value(self, attr: str, default: Any) -> Any:
+        """Return cfg value if a cfg was supplied, else the module default.
+
+        Lets legacy test constructions (no cfg=) keep working while new code
+        respects .env / Settings tunables.
+        """
+        if self._cfg is not None:
+            return getattr(self._cfg, attr, default)
+        return default
+
     def match(self, ac: dict[str, Any]) -> str | None:
         """Return the tracked heli id this feed entry belongs to, or None."""
         hit = self._by_hex.get(ac.get("hex"))
@@ -266,7 +253,7 @@ class FeederState:
             has_pos = ac.get("lat") is not None and ac.get("lon") is not None
             if not has_pos:
                 status = "no_signal"
-            elif age is not None and age > STALE_AFTER_S:
+            elif age is not None and age > self._cfg_value("stale_after_s", STALE_AFTER_S):
                 status = "stale"
             else:
                 status = "live"
@@ -320,9 +307,9 @@ class FeederState:
         cur_t, new_t = cur.get("position_time"), ac.get("position_time")
         cur_rank, new_rank = self._rank(cur.get("source")), self._rank(ac.get("source"))
         if new_rank < cur_rank:
-            return new_t is None or (time.time() - new_t) <= STALE_AFTER_S
+            return new_t is None or (time.time() - new_t) <= self._cfg_value("stale_after_s", STALE_AFTER_S)
         if new_rank > cur_rank:
-            return cur_t is None or (time.time() - cur_t) > STALE_AFTER_S
+            return cur_t is None or (time.time() - cur_t) > self._cfg_value("stale_after_s", STALE_AFTER_S)
         # Same rank, different label: keep the newer position and nothing older.
         return cur_t is None or new_t is None or new_t >= cur_t
 
@@ -344,7 +331,7 @@ class FeederState:
         now = time.time()
         for hid in list(self.aircraft):
             pt = self.aircraft[hid].get("position_time")
-            if pt is not None and (now - pt) > FORGET_AFTER_S:
+            if pt is not None and (now - pt) > self._cfg_value("forget_after_s", FORGET_AFTER_S):
                 del self.aircraft[hid]
 
     def _bump_epoch(self, heli_id: str) -> None:
@@ -375,7 +362,7 @@ class FeederState:
         if len(trail) < 2:
             return 0.0  # no previous segment to compare against yet
         prev, last = trail[-2], trail[-1]
-        if _distance_m(prev[0], prev[1], last[0], last[1]) < TRAIL_TURN_MOVE_M:
+        if _distance_m(prev[0], prev[1], last[0], last[1]) < self._cfg_value("trail_turn_move_m", TRAIL_TURN_MOVE_M):
             return 0.0
         return _heading_delta_deg(
             _bearing_deg(last[0], last[1], lat, lon),
@@ -393,7 +380,7 @@ class FeederState:
         t = now if pt is None else pt
         prev = self.last_contact.get(heli_id)
         # A long gap since the last contact means a new flight: start a fresh trail.
-        if prev is not None and (t - prev) > TRAIL_GAP_RESET_S:
+        if prev is not None and (t - prev) > self._cfg_value("trail_gap_reset_s", TRAIL_GAP_RESET_S):
             self.trails.pop(heli_id, None)
             self.trail_track.pop(heli_id, None)
             self._bump_epoch(heli_id)
@@ -439,21 +426,21 @@ class FeederState:
             #   * and TRAIL_MAX_INTERVAL_S keeps a hover or a taxi progressing.
             # `moved > 0` drops a repeated identical position, which every rule below
             # would otherwise happily record once its own threshold came due.
-            if dt >= TRAIL_MIN_INTERVAL_S and moved > 0:
+            if dt >= self._cfg_value("trail_min_interval_s", TRAIL_MIN_INTERVAL_S) and moved > 0:
                 turned = self._turned(heli_id, trail, lat, lon, track)
                 if (
-                    (turned >= TRAIL_TURN_DEG and moved >= TRAIL_TURN_MOVE_M)
-                    or moved >= TRAIL_STRAIGHT_MOVE_M
-                    or dt >= TRAIL_MAX_INTERVAL_S
+                    (turned >= self._cfg_value("trail_turn_deg", TRAIL_TURN_DEG) and moved >= self._cfg_value("trail_turn_move_m", TRAIL_TURN_MOVE_M))
+                    or moved >= self._cfg_value("trail_straight_move_m", TRAIL_STRAIGHT_MOVE_M)
+                    or dt >= self._cfg_value("trail_max_interval_s", TRAIL_MAX_INTERVAL_S)
                 ):
                     trail.append([lat, lon, t])
                     self.trail_track[heli_id] = track
         # Drop points older than 24h and cap the total length.
-        cutoff = t - TRAIL_MAX_AGE_S
+        cutoff = t - self._cfg_value("trail_max_age_s", TRAIL_MAX_AGE_S)
         while trail and trail[0][2] < cutoff:
             trail.pop(0)
-        if len(trail) > TRAIL_MAX_POINTS:
-            del trail[: len(trail) - TRAIL_MAX_POINTS]
+        if len(trail) > self._cfg_value("trail_max_points", TRAIL_MAX_POINTS):
+            del trail[: len(trail) - self._cfg_value("trail_max_points", TRAIL_MAX_POINTS)]
 
     def prune_trails(self, now: float | None = None) -> None:
         """Clear the trail of any vehicle offline longer than the gap threshold.
@@ -464,7 +451,7 @@ class FeederState:
         now = now if now is not None else time.time()
         for hid in list(self.trails):
             lc = self.last_contact.get(hid)
-            if lc is None or (now - lc) > TRAIL_GAP_RESET_S:
+            if lc is None or (now - lc) > self._cfg_value("trail_gap_reset_s", TRAIL_GAP_RESET_S):
                 del self.trails[hid]
                 self.trail_track.pop(hid, None)
                 self._bump_epoch(hid)
@@ -514,8 +501,8 @@ class FeederState:
             "epochs": {hid: self.trail_epoch.get(hid, 0) for hid, pts in self.trails.items() if pts},
             "trails": out,
             "full": full,
-            "max_age": TRAIL_MAX_AGE_S,
-            "max_points": TRAIL_MAX_POINTS,
+            "max_age": self._cfg_value("trail_max_age_s", TRAIL_MAX_AGE_S),
+            "max_points": self._cfg_value("trail_max_points", TRAIL_MAX_POINTS),
         }
 
     def feed_status(self) -> dict[str, Any]:
@@ -543,7 +530,7 @@ class FeederState:
                 self.helis
                 and self.matched_total == 0
                 and self.feed_aircraft_count > 0
-                and uptime > ROSTER_SUSPECT_AFTER_S
+                and uptime > self._cfg_value("roster_suspect_after_s", ROSTER_SUSPECT_AFTER_S)
             ),
         }
 
@@ -607,7 +594,7 @@ def _missing_hexes(state: FeederState, now: float | None = None) -> list[str]:
             continue
         ac = state.aircraft.get(heli.id)
         pt = ac.get("position_time") if ac else None
-        if pt is None or (now - pt) > STALE_AFTER_S:
+        if pt is None or (now - pt) > state._cfg_value("stale_after_s", STALE_AFTER_S):
             missing.append(heli.hex)
     return missing
 

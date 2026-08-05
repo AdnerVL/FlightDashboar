@@ -19,7 +19,9 @@ log = logging.getLogger("main")
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
-state = FeederState(settings.helis, canonical_fallbacks(settings.fallback_providers))
+state = FeederState(
+    settings.helis, canonical_fallbacks(settings.fallback_providers), cfg=settings
+)
 # Held open for the process's lifetime when configured, so it is built once here
 # rather than per connection — /api/health reports off it.
 stream = build_stream(settings)
