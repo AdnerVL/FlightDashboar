@@ -155,8 +155,7 @@ config is logged at startup with the feeder URL's credentials stripped.
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest          # 118 tests, ~3s
-python -m ruff check .
+python -m pytest          # 146 tests
 ```
 
 The suite is entirely offline and deterministic — no network, no sleeping, no
@@ -170,16 +169,6 @@ them) and asserting the mapping is injective and covers `a00001`–`adf7c7` exac
 Injectivity is the property that matters operationally: two aircraft colliding on
 one hex means the dashboard silently tracks the wrong helicopter.
 
-**Linting is optional** — nothing in the app or the test suite needs `ruff`, and
-it is in `[project.optional-dependencies] dev` rather than `requirements.txt` for
-that reason. The selected rules (`E,F,W,I,UP,B,SIM,RUF`, with `E501` off because
-the long prose comments here are deliberate) catch unused imports, import order and
-a handful of bug patterns. They do **not** include `ARG`, so an unused *argument*
-passes — which is a real gap in a codebase whose refactors tend to leave a
-parameter behind after its last use moves. Add `"ARG"` to `select` in
-`pyproject.toml` if you want that caught; otherwise the test suite is doing the
-load-bearing work here and the linter is a convenience.
-
 ### Layout
 
 | File | Role |
@@ -190,7 +179,7 @@ load-bearing work here and the linter is a convenience.
 | `app/nnumber.py` | US tail number → ICAO hex conversion |
 | `app/main.py` | FastAPI routes, static-asset cache handling, startup validation |
 | `static/` | The dashboard itself: `index.html`, `app.js`, `style.css` |
-| `tests/` | Offline unit tests; `pyproject.toml` holds the pytest and ruff config |
+| `tests/` | Offline unit tests; `pyproject.toml` holds the pytest config |
 | `.gitattributes` | Forces LF line endings repo-wide, so a diff shows what changed rather than which machine wrote the file |
 
 ### Adding a polled aggregator

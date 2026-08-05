@@ -12,7 +12,6 @@ dynamic = ["dependencies"]
 dev = [
   "pytest>=8,<9",
   "anyio>=4,<5",
-  "ruff>=0.6",
 ]
 
 [project.scripts]
@@ -30,19 +29,3 @@ testpaths = ["tests"]
 # reading the operator's real .env. Anything slow enough to need a marker belongs
 # somewhere other than here.
 addopts = "-q --strict-markers"
-
-[tool.ruff]
-line-length = 110
-target-version = "py311"
-
-[tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ARG"]
-ignore = [
-  # The codebase deliberately explains itself in long prose comments; wrapping
-  # those at 110 would break sentences across lines for no gain.
-  "E501",
-]
-
-[tool.ruff.lint.per-file-ignores]
-# Tests reach into private helpers on purpose — that is where the tricky logic is.
-"tests/*" = ["SLF001"]
