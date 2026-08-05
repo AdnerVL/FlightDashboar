@@ -40,7 +40,45 @@ once at import, so **any `.env` edit needs a server restart** to take effect:
 | `STATION_LAT` / `STATION_LON` | The receiver's location, which centers the 250 nm ADSBiq zone (default: the Fruitland Park, FL station) |
 | `FALLBACK_URL` | airplanes.live hex endpoint |
 | `FALLBACK_MIN_INTERVAL` | Seconds between polled-provider requests (default `10`). Once ADSBiq streams the zone, this path only serves aircraft outside it, and 1/s earns a 429 |
+| `TILE_URL` | Map tile URL template, fetched **by each visitor's browser** (default OpenStreetMap's own host). See [Map tiles](#map-tiles) — the default is not suitable for a busy dashboard |
+| `TILE_ATTRIBUTION` | Attribution HTML for the tile layer. A licence condition for most providers, not decoration |
+| `TILE_MAX_ZOOM` | How far the tile layer admits it can go (default `19`). The automatic camera never exceeds 13, so this only bounds manual zoom |
+| `HOME_ZOOM` | Zoom the map opens at, centered on `STATION_LAT`/`STATION_LON` (default `8`) |
 | `LISTEN_HOST` / `LISTEN_PORT` | Where the dashboard server binds |
+
+### Map tiles
+
+Tiles are fetched by **each visitor's browser, directly from `TILE_URL`** — they
+never pass through this server, and there is no tile-proxy route. That is the
+right shape, but it is not a way around a tile host's usage limits: those are
+enforced on the **referer and origin** of the requests rather than on which IP
+each one came from, so spreading the load across a thousand visitors is the
+pattern a usage policy names rather than a way around one.
+
+The default host, `tile.openstreetmap.org`, **donates** its tiles. It is fine for
+a handful of operators and will get your referer refused if you point real
+traffic at it — and because those requests never touch this server, that failure
+arrives as *visitors reporting a blank map* while every dashboard metric here
+stays green. The server logs a warning at startup while `TILE_URL` still points
+there. For anything busier, set it to a provider that sells this traffic
+(MapTiler, Mapbox, Stadia, Thunderforest) or to your own tile server.
+
+A provider key lives in `TILE_URL`, so `/api/config` publishes it to every
+visitor. That is unavoidable — the browser is what makes the request — and it is
+the intended model for these keys, but only if you **restrict the key to your
+domain** at the provider.
+
+Two smaller things the tile config now gets right:
+
+- **No `{s}` subdomain placeholder.** Tile hosts serve over HTTP/2 from a single
+  name; rotating across `a.`/`b.`/`c.` only fragments the browser's connection
+  reuse and costs a handshake per subdomain.
+- **The map opens at the station, not over the continent.** The opening view used
+  to be the middle of the United States at zoom 4, so every visitor downloaded a
+  screenful of tiles they never looked at and then flew to the fleet — two sets of
+  tiles fetched to show one. The first automatic fit also jumps rather than
+  animating, since a zoom animation renders the intermediate scales on the way and
+  fetches a tile set for each.
 
 ### Fleet groups
 
@@ -393,9 +431,11 @@ which catches a pinned `hex` that disagrees with the tail number at startup.
   which destroyed whatever was focused once a second. Rows are now built once per
   aircraft and updated in place, and the list is only reordered when the order
   actually changes, with focus restored across it.
-- **Internet**: map tiles come from `tile.openstreetmap.org` and Leaflet from
-  a CDN, so the browser needs outbound internet. For a fully air-gapped LAN,
-  vendor Leaflet locally and point the tile layer at a self-hosted tile server.
+- **Internet**: map tiles come from `TILE_URL` and Leaflet from a CDN, so the
+  browser needs outbound internet — and it is the *browser* that needs it, not
+  this server, which never fetches either. For a fully air-gapped LAN, vendor
+  Leaflet locally and point `TILE_URL` at a self-hosted tile server. See
+  [Map tiles](#map-tiles) for why that setting matters well before air-gapping does.
 - **Editing `app.js` or `style.css`** needs only a reload, not a restart — but
   the URLs are stamped with each file's mtime (`app.js?v=…`) and served
   `Cache-Control: no-cache`. Both are there because Starlette otherwise sends

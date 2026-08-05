@@ -63,6 +63,7 @@
   let focusId = null;           // if set, camera centers on just this heli (map-click clears it)
   let focusJustSet = false;     // zoom in once when focus begins
   let lastFitKey = "";          // set of framed live ids, to avoid needless refits
+  let firstFit = true;          // a freshly built map's first fit jumps; later ones animate
   let lastAircraft = [];        // most recent snapshot, for instant re-render on toggle
   let lastData = null;          // the whole payload, so panel-only re-renders can reuse it
 
@@ -70,26 +71,57 @@
   const trails = {};   // heli id -> { casing: L.Polyline, line: L.Polyline }
 
   // ---- Map ----------------------------------------------------------------
-  const TILE_URL = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
-  const TILE_ATTRIB =
+  // Tiles are fetched by THIS browser, straight from the tile host — they never
+  // pass through the dashboard's server. Note that this does not exempt a busy
+  // dashboard from the host's usage policy, which is enforced on the referer of
+  // those requests and not on which IP each one came from; see DEFAULT_TILE_URL
+  // in app/config.py.
+  //
+  // All four values below are replaced from /api/config before the map is built,
+  // so switching tile providers is a .env edit rather than a code change. The
+  // literals here are only what we fall back to if that fetch fails.
+  //
+  // No `{s}`: tile hosts serve over HTTP/2 from a single name now, and rotating
+  // subdomains only fragments this browser's connection reuse.
+  let tileUrl = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+  let tileAttrib =
     '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
-  const HOME_VIEW = { center: [39.5, -98.35], zoom: 4 };
+  let tileMaxZoom = 19;
+  // Where the map opens before any aircraft have been framed. This used to be the
+  // middle of the United States at zoom 4, which cost every visitor a screenful of
+  // continental tiles they never looked at, followed by a flight to the fleet —
+  // two sets of tiles fetched to show one, from a host that is donating them. The
+  // server sends the station's own coordinates, so the first tiles the browser
+  // asks for are the ones it is going to keep.
+  let homeView = { center: [28.8608, -81.9081], zoom: 8 };
+
+  // The server warns about an out-of-range zoom rather than refusing to start, so
+  // the client is what has to survive one.
+  const clampZoom = (v, fallback, min = 0) =>
+    Number.isFinite(v) ? Math.min(24, Math.max(min, Math.round(v))) : fallback;
+
+  // How long we wait for /api/config before opening the map on the literals above.
+  // This gates first paint, because the tile host is now the server's answer to
+  // give — so unlike the rest of that fetch, it cannot be left untimed: a hung
+  // server would mean no map at all, where it used to mean a map with no data.
+  const CONFIG_TIMEOUT_MS = 5000;
 
   // `Lx` is the Leaflet bound to whichever document the map currently lives in.
   // It is the opener's `L` normally, and the pop-out window's own copy while the
   // map is floating — see popOutMap() for why that distinction matters.
   let Lx = window.L;
   let map = null;
-  let lastView = { ...HOME_VIEW }; // last view we could read; survives a closing map
+  let lastView = { ...homeView }; // last view we could read; survives a closing map
 
   function buildMap(container, LL, view) {
     Lx = LL;
+    firstFit = true; // a freshly built map frames without animating; see updateCamera
     map = LL.map(container, { zoomControl: true, worldCopyJump: true })
       .setView(view.center, view.zoom);
     map.on("moveend zoomend", () => {
       try { lastView = { center: map.getCenter(), zoom: map.getZoom() }; } catch { /* closing */ }
     });
-    LL.tileLayer(TILE_URL, { maxZoom: 19, attribution: TILE_ATTRIB }).addTo(map);
+    LL.tileLayer(tileUrl, { maxZoom: tileMaxZoom, attribution: tileAttrib }).addTo(map);
 
     // Trails get their own panes so every casing stays beneath every colored
     // line. Sharing one pane would let a later heli's casing paint over an
@@ -132,7 +164,9 @@
   // whole DOM with it. So let go of the reference and skip remove().
   const abandonMap = releaseMap;
 
-  buildMap(document.getElementById("map"), window.L, HOME_VIEW);
+  // The map is built in init(), once /api/config has said which tile host to use
+  // and where to open. Building it here — before that answer arrives — is what
+  // made the old continental home view unavoidable.
 
   // ---- Helpers ------------------------------------------------------------
   // Escape feed-supplied text before putting it in HTML. ADS-B callsigns and
@@ -425,7 +459,13 @@
     const b = Lx.latLngBounds(bounds);
     if (key !== lastFitKey || !map.getBounds().contains(b)) {
       // Selection changed, or the group grew past the view: (re)frame + zoom.
-      map.fitBounds(b, { padding: [60, 60], maxZoom: 13, animate: true });
+      // The first fit after a map is built jumps instead of animating. A zoom
+      // animation renders the intermediate scales on the way, fetching a tile set
+      // for each and discarding them a moment later — worth it as feedback for a
+      // move the visitor asked for, wasted on the one that merely gets them from
+      // the opening view to the fleet.
+      map.fitBounds(b, { padding: [60, 60], maxZoom: 13, animate: !firstFit });
+      firstFit = false;
       lastFitKey = key;
       return;
     }
@@ -755,7 +795,7 @@
       // #foot-meta is rewritten by renderPanel on every poll, so a message
       // parked there would vanish within the second.
       pipWindow = null;
-      if (!map) buildMap(document.getElementById("map"), window.L, HOME_VIEW);
+      if (!map) buildMap(document.getElementById("map"), window.L, lastView);
       setPopoutUi(false);
       renderMap(lastAircraft);
       popout.textContent = "⧉ Pop out failed — retry";
@@ -885,12 +925,30 @@
 
   async function init() {
     try {
-      const cfg = await (await fetch("/api/config")).json();
+      const cfg = await (await fetch("/api/config", {
+        signal: AbortSignal.timeout(CONFIG_TIMEOUT_MS),
+      })).json();
       if (cfg.poll_interval) pollMs = Math.max(500, cfg.poll_interval * 1000);
       // Config order is the stable one: it survives a heli dropping off the feed.
       if (Array.isArray(cfg.groups) && cfg.groups.length) registerGroups(cfg.groups);
       else if (Array.isArray(cfg.tracked)) registerGroups([{ name: DEFAULT_GROUP, ids: cfg.tracked }]);
-    } catch { /* use default */ }
+      // Tile host and opening view, so a provider change is a .env edit.
+      if (cfg.tiles?.url) tileUrl = cfg.tiles.url;
+      if (cfg.tiles?.attribution) tileAttrib = cfg.tiles.attribution;
+      tileMaxZoom = clampZoom(cfg.tiles?.max_zoom, tileMaxZoom, 1);
+      if (Number.isFinite(cfg.home?.lat) && Number.isFinite(cfg.home?.lon)) {
+        homeView = {
+          center: [cfg.home.lat, cfg.home.lon],
+          zoom: clampZoom(cfg.home.zoom, homeView.zoom),
+        };
+      }
+    } catch { /* fall back to the literals at the top of this file */ }
+
+    // Only now, with a tile host and an opening view settled, is it worth asking
+    // the browser for any tiles at all.
+    lastView = { ...homeView };
+    buildMap(document.getElementById("map"), window.L, homeView);
+
     // Always show the control; a disabled button with a reason beats a missing
     // one when the API is absent only because of how the page was reached.
     const popout = document.getElementById("popout");
@@ -904,9 +962,17 @@
         "Needs a Chromium browser on localhost or HTTPS — plain HTTP over the LAN isn't a secure context.";
     }
 
-    await fetchTrails();
+    // Aircraft first, trails second. Trails used to be awaited before the first
+    // tick, which meant nothing at all appeared until a cold client had been sent
+    // every point of every trail — a megabyte or more, and the one payload here
+    // that is measured in megabytes. Markers are what a visitor is waiting to see,
+    // they cost 8 KiB, and the history draws itself in a moment either way.
     await tick();
     startLoop(tick, pollMs);
+    await fetchTrails();
+    // Draw the history as soon as it lands rather than on the next tick, which
+    // could be a whole POLL_INTERVAL away.
+    if (map && lastAircraft.length) renderMap(lastAircraft);
     startLoop(fetchTrails, TRAILS_MS);
   }
 

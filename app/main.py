@@ -171,7 +171,17 @@ async def api_health() -> JSONResponse:
 
 @app.get("/api/config")
 async def api_config() -> JSONResponse:
-    """Non-secret settings the frontend needs (no credentials exposed)."""
+    """Non-secret settings the frontend needs.
+
+    Never the feeder credentials or the ADSBiq token — those are ours, and this
+    endpoint is unauthenticated.
+
+    ``tiles.url`` is the exception that is not really one: tiles are fetched by
+    the browser, so a provider key embedded in that URL is *necessarily* visible
+    to every visitor. That is how those keys are designed to be used, but it only
+    holds if the key is restricted to your domain at the provider. An
+    unrestricted key published here is one anyone can spend.
+    """
     return JSONResponse(
         {
             "poll_interval": settings.poll_interval,
@@ -179,6 +189,14 @@ async def api_config() -> JSONResponse:
             "fallback_providers": settings.fallback_providers if settings.fallback_enabled else [],
             "tracked": settings.heli_ids,
             "groups": settings.groups,
+            # Sent rather than hardcoded in app.js so switching tile providers is
+            # a .env edit and a restart, not a code change.
+            "tiles": {
+                "url": settings.tile_url,
+                "attribution": settings.tile_attribution,
+                "max_zoom": settings.tile_max_zoom,
+            },
+            "home": settings.home_view,
         }
     )
 

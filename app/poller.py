@@ -717,7 +717,7 @@ async def poll_loop(state: FeederState, cfg: Settings = settings) -> None:
             if elapsed > cfg.poll_interval and not slow_warned:
                 slow_warned = True
                 log.warning(
-                    "A poll cycle took %.1fs but POLL_INTERVAL is %.1fs — the feeder's "
+                    "A poll cycle took %.1fs but POLL_INTERVAL is %.1fs - the feeder's "
                     "round-trip is the real interval. Raise POLL_INTERVAL to about %.0fs "
                     "to stop polling flat out.",
                     elapsed, cfg.poll_interval, max(1.0, elapsed * 1.5),

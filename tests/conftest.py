@@ -42,6 +42,15 @@ def cfg() -> Settings:
         adsbiq_token="tok",
         station_lat=28.8608,
         station_lon=-81.9081,
+        # Spelled out like everything else here: these have env-reading defaults,
+        # and a TILE_URL in the operator's real .env would otherwise leak in and
+        # make the tile-host warning test pass or fail depending on whose machine
+        # it runs on. A metered host by default, so only the tests that are about
+        # that warning have to opt into triggering it.
+        tile_url="https://tiles.example.com/{z}/{x}/{y}.png?key=k",
+        tile_attribution="&copy; Example",
+        tile_max_zoom=19,
+        home_zoom=8,
         listen_host="0.0.0.0",
         listen_port=5000,
     )

@@ -38,6 +38,38 @@ def test_redacted_url_is_ascii_only() -> None:
     redact_url("https://h.ts.net/a.json?t=1").encode("ascii")
 
 
+def test_every_loggable_string_is_ascii_only() -> None:
+    """The same hazard as above, applied to the whole package rather than one
+    function. `problems()` and `warnings()` are logged at startup and every
+    `log.*()` call goes to the same console, so a stray em dash in any of them is
+    a logging error on a cp1252 terminal — the one place an operator is looking
+    when a misconfiguration has just stopped the server.
+
+    Scanned from the source rather than by calling them, because most of these
+    strings only appear on a config path a test would have to contrive.
+    Deliberately narrow: comments and docstrings are never emitted, and holding
+    them to ASCII would mean rewriting the prose this codebase explains itself in.
+    """
+    import ast
+    import pathlib
+
+    offenders: list[str] = []
+    package = pathlib.Path(__file__).resolve().parent.parent / "app"
+    for path in sorted(package.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            is_log = isinstance(node.func.value, ast.Name) and node.func.value.id == "log"
+            if not is_log and node.func.attr != "append":
+                continue
+            for arg in node.args:
+                for s in ast.walk(arg):
+                    if isinstance(s, ast.Constant) and isinstance(s.value, str):
+                        if any(ord(c) > 127 for c in s.value):
+                            offenders.append(f"{path.name}:{s.lineno} {s.value[:60]!r}")
+    assert not offenders, "non-ASCII in strings that reach the console: " + "; ".join(offenders)
+
+
 # --- fleet entries -----------------------------------------------------------
 
 
@@ -187,6 +219,96 @@ def test_feeder_auth_is_none_when_unset(cfg: Settings) -> None:
 
     assert replace(cfg, feeder_user="", feeder_pass="").feeder_auth is None
     assert cfg.feeder_auth == ("u", "p")
+
+
+# --- map tiles ---------------------------------------------------------------
+
+
+def test_a_donated_tile_host_warns_but_does_not_block_startup(cfg: Settings) -> None:
+    """Tiles are fetched browser-side, so this load never appears on this server —
+    it appears as visitors seeing a blank map. Hence saying it at startup."""
+    from dataclasses import replace
+
+    from app.config import DEFAULT_TILE_URL
+
+    warned = replace(cfg, tile_url=DEFAULT_TILE_URL)
+    assert warned.problems() == []
+    assert any("tile.openstreetmap.org" in w for w in warned.warnings())
+
+
+def test_a_metered_tile_host_does_not_warn(cfg: Settings) -> None:
+    assert not any("tile" in w.lower() for w in cfg.warnings())
+
+
+@pytest.mark.parametrize(
+    ("host", "unmetered"),
+    [
+        ("tile.openstreetmap.org", True),
+        ("b.tile.openstreetmap.org", True),   # the a./b./c. names still resolve
+        ("TILE.OpenStreetMap.ORG", True),     # hosts are case-insensitive
+        ("tile.openstreetmap.org.", True),    # a fully-qualified trailing dot
+        ("tile.osm.org", True),
+        ("api.maptiler.com", False),
+        ("tiles.example.com", False),
+        # Suffix matching must not be substring matching: this is somebody else's
+        # domain that merely ends in a lookalike label.
+        ("nottile.openstreetmap.org.evil.com", False),
+        ("", False),
+    ],
+)
+def test_unmetered_host_matching(host: str, unmetered: bool) -> None:
+    from app.config import is_unmetered_tile_host
+
+    assert is_unmetered_tile_host(host) is unmetered
+
+
+def test_a_tile_url_missing_its_placeholders_warns() -> None:
+    """Leaflet would request the literal string, every tile would 404, and the
+    visitor would get a blank map with nothing naming the setting."""
+    from dataclasses import replace
+
+    s = Settings(feeder_url="https://f/x.json", helis=[], tile_url="https://tiles.example.com/map.png")
+    assert s.problems() == []
+    assert any("TILE_URL is missing" in w and "{z}" in w for w in s.warnings())
+    # A same-origin self-hosted path is legitimate and must not be flagged.
+    ok = replace(s, tile_url="/tiles/{z}/{x}/{y}.png")
+    assert not any("TILE_URL" in w for w in ok.warnings())
+
+
+def test_the_default_tile_url_has_no_subdomain_placeholder() -> None:
+    """Tile hosts serve over HTTP/2 from one name; rotating a./b./c. only
+    fragments the browser's connection reuse."""
+    from app.config import DEFAULT_TILE_URL
+
+    assert "{s}" not in DEFAULT_TILE_URL
+    assert DEFAULT_TILE_URL.startswith("https://")
+
+
+@pytest.mark.parametrize(("field", "value"), [("tile_max_zoom", 0), ("home_zoom", 40)])
+def test_an_out_of_range_zoom_warns_rather_than_blocking(cfg: Settings, field: str, value: int) -> None:
+    """Zoom is cosmetic and the client clamps it, so it does not meet the bar for
+    refusing to start — but the symptom is otherwise a map that opens somewhere
+    absurd with nothing pointing at the setting."""
+    from dataclasses import replace
+
+    bad = replace(cfg, **{field: value})
+    assert bad.problems() == []
+    assert any(field.upper() in w for w in bad.warnings())
+
+
+def test_home_view_is_the_station_not_a_hardcoded_continent(cfg: Settings) -> None:
+    """The receiver is by definition near the aircraft it can hear, so opening
+    there is what stops a visitor paying for a set of tiles they never look at."""
+    from dataclasses import replace
+
+    view = replace(cfg, station_lat=41.5, station_lon=-87.6, home_zoom=9).home_view
+    assert view == {"lat": 41.5, "lon": -87.6, "zoom": 9.0}
+
+
+def test_tile_host_survives_an_unparseable_url(cfg: Settings) -> None:
+    from dataclasses import replace
+
+    assert replace(cfg, tile_url="not a url at all").tile_host == ""
 
 
 def test_groups_preserve_config_order_and_slot_position(cfg: Settings) -> None:

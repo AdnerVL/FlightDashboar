@@ -32,6 +32,37 @@ FLEET_FILE = PROJECT_ROOT / "fleet.json"
 # always has exactly one grouping model to render.
 DEFAULT_GROUP = "Fleet"
 
+# --- Map tiles ---------------------------------------------------------------
+# Tiles are fetched by each visitor's *browser*, straight from this URL — they
+# never pass through this server. That is the right shape, but it is not a way
+# around a tile host's usage limits: those are enforced on the Referer and origin
+# of the requests rather than on which IP each one came from, so spreading the
+# load across a thousand visitors is the pattern a usage policy names, not a way
+# around one. A busy dashboard needs a provider that sells this traffic, or its
+# own tile server.
+#
+# No `{s}` subdomain placeholder. Tile hosts serve over HTTP/2 from a single name
+# now, where rotating across a./b./c. only fragments the browser's connection
+# reuse and costs a handshake per subdomain.
+DEFAULT_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+DEFAULT_TILE_ATTRIBUTION = (
+    '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+)
+# Hosts whose tiles are donated rather than sold. Warned about at startup, since
+# the dashboard works perfectly well against them right up to the point where the
+# traffic stops being a handful of operators.
+#
+# Matched on the domain and any subdomain of it, not on an exact string: the
+# a./b./c. names still resolve, so an exact-match list would say nothing about a
+# TILE_URL that had simply kept one of them.
+UNMETERED_TILE_DOMAINS = ("tile.openstreetmap.org", "tile.osm.org", "tile.opentopomap.org")
+
+
+def is_unmetered_tile_host(host: str) -> bool:
+    """Whether ``host`` belongs to a project that donates its tiles."""
+    host = host.lower().rstrip(".")
+    return any(host == d or host.endswith(f".{d}") for d in UNMETERED_TILE_DOMAINS)
+
 
 def _clean(value: str | None) -> str:
     """Strip surrounding whitespace and any trailing inline '# comment'."""
@@ -227,7 +258,7 @@ def _load_fleet_file() -> list[TrackedHeli] | None:
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        log.warning("Ignoring %s (%s) — falling back to HELI_HEXES", FLEET_FILE.name, exc)
+        log.warning("Ignoring %s (%s) - falling back to HELI_HEXES", FLEET_FILE.name, exc)
         return None
 
     if not isinstance(raw, dict):
@@ -255,7 +286,7 @@ def _load_helis() -> list[TrackedHeli]:
     from_file = _load_fleet_file()
     if from_file is not None:
         if not from_file:
-            log.warning("%s contains no aircraft — tracking nothing", FLEET_FILE.name)
+            log.warning("%s contains no aircraft - tracking nothing", FLEET_FILE.name)
         return from_file
     return _parse_helis("HELI_HEXES")
 
@@ -298,6 +329,18 @@ class Settings:
     station_lat: float = field(default_factory=lambda: _as_float("STATION_LAT", 28.8608))
     station_lon: float = field(default_factory=lambda: _as_float("STATION_LON", -81.9081))
 
+    # --- Map tiles, fetched browser-side. See DEFAULT_TILE_URL above for why
+    # that does not exempt a busy dashboard from a tile host's usage policy.
+    tile_url: str = field(default_factory=lambda: _clean(os.getenv("TILE_URL")) or DEFAULT_TILE_URL)
+    tile_attribution: str = field(
+        default_factory=lambda: _clean(os.getenv("TILE_ATTRIBUTION")) or DEFAULT_TILE_ATTRIBUTION
+    )
+    # How far the tile layer admits it can go. The automatic camera never asks for
+    # more than 13, so this only bounds how far a visitor can zoom by hand.
+    tile_max_zoom: int = field(default_factory=lambda: _as_int("TILE_MAX_ZOOM", 19))
+    # Zoom the map opens at, centered on the station — see `home_view`.
+    home_zoom: int = field(default_factory=lambda: _as_int("HOME_ZOOM", 8))
+
     listen_host: str = field(default_factory=lambda: _clean(os.getenv("LISTEN_HOST")) or "0.0.0.0")
     listen_port: int = field(default_factory=lambda: _as_int("LISTEN_PORT", 8000))
 
@@ -329,6 +372,26 @@ class Settings:
         return [h.hex for h in self.helis if h.hex]
 
     @property
+    def tile_host(self) -> str:
+        """Host serving the map tiles, for the startup warning below."""
+        try:
+            return urlsplit(self.tile_url).hostname or ""
+        except ValueError:
+            return ""
+
+    @property
+    def home_view(self) -> dict[str, float]:
+        """Where the map opens before any aircraft have been framed.
+
+        The station, not a hardcoded continental view. The old default put every
+        visitor over the middle of the United States at zoom 4, which meant
+        downloading a screenful of tiles nobody looked at and then flying to the
+        fleet — two sets of tiles fetched to show one. The receiver is by
+        definition near the aircraft it can hear, so it is the right opening shot.
+        """
+        return {"lat": self.station_lat, "lon": self.station_lon, "zoom": float(self.home_zoom)}
+
+    @property
     def feeder_url_safe(self) -> str:
         """The feeder URL with its secrets stripped, for anything user-facing.
 
@@ -349,7 +412,7 @@ class Settings:
         """
         found: list[str] = []
         if not self.feeder_url:
-            found.append("FEEDER_URL is not set — there is no feeder to poll.")
+            found.append("FEEDER_URL is not set - there is no feeder to poll.")
         elif not self.feeder_url.lower().startswith(("http://", "https://")):
             found.append(f"FEEDER_URL must be an http(s) URL, got {self.feeder_url_safe!r}.")
         if self.poll_interval <= 0:
@@ -369,14 +432,38 @@ class Settings:
         """
         found: list[str] = []
         if not self.helis:
-            found.append("No aircraft configured — set up fleet.json or HELI_HEXES.")
+            found.append("No aircraft configured - set up fleet.json or HELI_HEXES.")
         if no_hex := [h.id for h in self.helis if not h.hex]:
             found.append(
-                f"No ICAO hex for {', '.join(no_hex)} — these match on callsign only, "
+                f"No ICAO hex for {', '.join(no_hex)} - these match on callsign only, "
                 "which most feeds do not broadcast. Pin a 'hex' in fleet.json."
             )
         if self.fallback_enabled and not canonical_fallbacks(self.fallback_providers):
             found.append("FALLBACK_ENABLED is on but FALLBACK_PROVIDERS names nothing usable.")
+        # A URL template missing its placeholders is a blank map: Leaflet requests
+        # the literal string, every tile 404s, and nothing anywhere names the
+        # setting. Not fatal, because tiles are cosmetic next to the fleet's
+        # positions and a dashboard with no basemap still does its job.
+        if missing := [p for p in ("{z}", "{x}", "{y}") if p not in self.tile_url]:
+            found.append(
+                f"TILE_URL is missing {', '.join(missing)} - Leaflet fills those in per tile, so "
+                "without them every tile request 404s and the map renders blank."
+            )
+        if is_unmetered_tile_host(self.tile_host):
+            found.append(
+                f"Map tiles come from {self.tile_host}, which donates them and whose usage policy "
+                "does not cover a high-traffic dashboard. Fine for a handful of operators. Because "
+                "each browser fetches tiles directly, that load never shows up here - it shows up "
+                "as visitors seeing a blank map once the host starts refusing the referer. Set "
+                "TILE_URL to a provider that sells this traffic, or to your own tile server."
+            )
+        # Zoom is cosmetic, so a bad value is not worth refusing to start over; the
+        # client clamps it. Said out loud because the symptom otherwise is a map
+        # that opens somewhere absurd with nothing pointing at the setting.
+        if not 1 <= self.tile_max_zoom <= 24:
+            found.append(f"TILE_MAX_ZOOM should be 1-24, got {self.tile_max_zoom} - the client will clamp it.")
+        if not 0 <= self.home_zoom <= 24:
+            found.append(f"HOME_ZOOM should be 0-24, got {self.home_zoom} - the client will clamp it.")
         return found
 
 
